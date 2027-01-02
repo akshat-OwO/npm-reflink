@@ -34,7 +34,7 @@ pub(in crate::eligibility) fn parse_npmrc_layer(
     layer
 }
 
-const OBJECT_AS_TRUE_KEYS: [&str; 32] = [
+const OBJECT_AS_TRUE_KEYS: [&str; 33] = [
     "allow-scripts-pending",
     "allow-scripts-pin",
     "audit",
@@ -46,6 +46,7 @@ const OBJECT_AS_TRUE_KEYS: [&str; 32] = [
     "engine-strict",
     "force",
     "foreground-scripts",
+    "format-package-lock",
     "fund",
     "global",
     "global-style",

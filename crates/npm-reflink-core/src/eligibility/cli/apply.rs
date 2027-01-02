@@ -151,6 +151,14 @@ fn apply_cli_flag_body<'a>(
             reject_eq_val(flag, eq_val)?;
             state.layer.save = Some(ConfigValue::Valid(false));
         }
+        "--format-package-lock" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.format_package_lock = Some(ConfigValue::Valid(val));
+        }
+        "--no-format-package-lock" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.format_package_lock = Some(ConfigValue::Valid(false));
+        }
         "--save" => {
             let val = parse_cli_bool(flag, eq_val, true)?;
             if val {

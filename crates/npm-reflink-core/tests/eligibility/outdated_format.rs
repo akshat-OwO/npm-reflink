@@ -262,3 +262,104 @@ fn a_valid_lockfile_version_is_read_as_npm_reads_it() {
         }
     }
 }
+
+#[test]
+fn format_package_lock_false_saves_compact_json_on_install_only() {
+    let assert_compact_save = |project: &Project, argv: &[&str], env: &BTreeMap<String, String>| {
+        for npm in NPMS {
+            let (_npm_dir, runtime) = npm_runtime_with_version(npm);
+            let Eligibility::Eligible(plan) =
+                eval_dir_rt(project.dir.path(), argv, linux_glibc(), env, Some(&runtime))
+            else {
+                panic!("npm {npm} {argv:?}: expected eligible");
+            };
+            assert!(!plan.format_package_lock, "npm {npm} {argv:?}");
+            for save in [&plan.lockfile_save, &plan.noop_lockfile_save] {
+                let save = save.as_deref().expect("expected compact lockfile save");
+                assert!(
+                    !save.contents.contains('\n'),
+                    "npm {npm}: {}",
+                    save.contents
+                );
+                assert!(!save.contents.ends_with('\n'), "npm {npm}");
+                let parsed: Value = serde_json::from_str(&save.contents).unwrap();
+                assert_eq!(parsed["lockfileVersion"], json!(3));
+            }
+        }
+    };
+
+    let from_npmrc = Project::with_a(3, unchanged).npmrc("format-package-lock=false\n");
+    assert_compact_save(&from_npmrc, &["install"], &empty_env());
+    for argv in [&["ci"][..], &["install", "--no-save"]] {
+        for npm in NPMS {
+            from_npmrc.assert_eligible(npm, argv);
+        }
+    }
+
+    let from_cli = Project::with_a(3, unchanged);
+    for argv in [
+        &["install", "--no-format-package-lock"][..],
+        &["install", "--format-package-lock=false"],
+        &["--no-format-package-lock", "install"],
+    ] {
+        assert_compact_save(&from_cli, argv, &empty_env());
+    }
+
+    let from_env = Project::with_a(3, unchanged);
+    assert_compact_save(
+        &from_env,
+        &["install"],
+        &env_map(&[("npm_config_format_package_lock", "false")]),
+    );
+
+    for npm in NPMS {
+        let (_npm_dir, runtime) = npm_runtime_with_version(npm);
+        let Eligibility::Eligible(plan) = eval_dir_rt(
+            from_npmrc.dir.path(),
+            &["install", "--format-package-lock"],
+            linux_glibc(),
+            &empty_env(),
+            Some(&runtime),
+        ) else {
+            panic!("npm {npm}: expected eligible");
+        };
+        assert!(plan.format_package_lock);
+        assert!(plan.lockfile_save.is_none());
+        assert!(plan.noop_lockfile_save.is_none());
+    }
+
+    let already_compact = Project::with_a(3, unchanged).npmrc("format-package-lock=false\n");
+    let raw = fs::read_to_string(already_compact.dir.path().join("package-lock.json")).unwrap();
+    let val: Value = serde_json::from_str(&raw).unwrap();
+    let Eligibility::Eligible(initial) =
+        eval_with_npm(already_compact.dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible");
+    };
+    let compact_text = initial.lockfile_save.unwrap().contents;
+    assert_eq!(serde_json::from_str::<Value>(&compact_text).unwrap(), val);
+    fs::write(
+        already_compact.dir.path().join("package-lock.json"),
+        &compact_text,
+    )
+    .unwrap();
+    for npm in NPMS {
+        already_compact.assert_eligible(npm, &["install"]);
+    }
+
+    let reindented = Project::with_a(3, unchanged);
+    fs::write(
+        reindented.dir.path().join("package-lock.json"),
+        &compact_text,
+    )
+    .unwrap();
+    for npm in NPMS {
+        let Eligibility::Eligible(plan) = eval_with_npm(reindented.dir.path(), npm, &["install"])
+        else {
+            panic!("npm {npm}: expected eligible");
+        };
+        let save = plan.lockfile_save.as_deref().expect("expected re-indent");
+        assert!(save.contents.ends_with('\n'), "npm {npm}");
+        assert!(save.contents.contains("\n  \"name\": "), "npm {npm}");
+    }
+}

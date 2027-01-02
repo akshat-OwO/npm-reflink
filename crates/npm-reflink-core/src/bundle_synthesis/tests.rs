@@ -162,6 +162,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
         saves_lockfile: false,
+        format_package_lock: true,
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),

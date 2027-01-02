@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use super::{
-    ExpectedEntry, HiddenEntries, has_any_non_dot_entry, is_empty_tree_up_to_date, mtime_not_newer,
-    raw_bin_diff_paths_exist, verify_nm_dir_entries,
+    ExpectedEntry, HiddenEntries, entry_match::hidden_entries_match_linked, has_any_non_dot_entry,
+    is_empty_tree_up_to_date, mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
@@ -21,6 +21,7 @@ pub(super) fn is_linked_tree_up_to_date(
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
     manifests: &ProjectManifests<'_>,
+    lockfile_raw: Option<&str>,
     entries: &mut HiddenEntries,
 ) -> bool {
     if plan.nodes.is_empty() && linked.workspaces.is_empty() {
@@ -170,7 +171,10 @@ pub(super) fn is_linked_tree_up_to_date(
     if !installed_entries_match(cwd, plan, linked, manifests, lock_deadline) {
         return false;
     }
-    *entries = HiddenEntries::new(&hidden, plan, reads_other_urls);
+    let stale = reads_other_urls
+        || lockfile_raw
+            .is_some_and(|raw| !hidden_entries_match_linked(&raw_hidden, raw, plan, linked));
+    *entries = HiddenEntries::new(&hidden, plan, stale);
     true
 }
 
@@ -231,6 +235,7 @@ fn installed_entries_match(
         }
     }
 
+    let mut nested_nm_abs = PathBuf::new();
     for node in &plan.nodes {
         if !node.has_bundle_dependencies
             && matches!(
@@ -238,7 +243,8 @@ fn installed_entries_match(
                 PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
             )
         {
-            let nested_nm_abs = cwd.join(&node.path).join("node_modules");
+            nested_nm_abs.clear();
+            nested_nm_abs.extend([cwd, Path::new(&node.path), Path::new("node_modules")]);
             if fs::symlink_metadata(&nested_nm_abs).is_ok()
                 && has_any_non_dot_entry(&nested_nm_abs).unwrap_or(true)
             {
@@ -311,7 +317,7 @@ fn verify_linked_store_containers(
             return false;
         }
         let entry_path = entry.path();
-        let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+        let Ok(entry_meta) = metadata_in_listing(&entry) else {
             return false;
         };
         if !mtime_not_newer(&entry_meta, lock_deadline) {
@@ -345,7 +351,7 @@ fn verify_linked_store_containers(
                 if !expected_keys.contains(full_key.as_str()) {
                     return false;
                 }
-                let Ok(sub_meta) = fs::symlink_metadata(sub.path()) else {
+                let Ok(sub_meta) = metadata_in_listing(&sub) else {
                     return false;
                 };
                 if !mtime_not_newer(&sub_meta, lock_deadline) {
@@ -362,4 +368,12 @@ fn verify_linked_store_containers(
     }
 
     seen_count == expected_keys.len()
+}
+
+fn metadata_in_listing(entry: &fs::DirEntry) -> io::Result<fs::Metadata> {
+    if cfg!(windows) {
+        fs::symlink_metadata(entry.path())
+    } else {
+        entry.metadata()
+    }
 }

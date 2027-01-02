@@ -33,6 +33,7 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) release_cutoff: ReleaseCutoff,
     pub(in crate::eligibility) npm_major: Option<u32>,
     pub(in crate::eligibility) save: Option<bool>,
+    pub(in crate::eligibility) format_package_lock: bool,
     pub(in crate::eligibility) lockfile_version: Option<String>,
     pub(in crate::eligibility) refused_lockfile_version: Option<String>,
     pub(in crate::eligibility) config_warnings: Vec<ConfigWarning>,
@@ -46,6 +47,17 @@ impl EffectiveConfig {
             } else {
                 AllowSourceMode::None
             })
+    }
+
+    pub(in crate::eligibility) fn lockfile_format<'m>(
+        &self,
+        root_format: &'m crate::json_format::JsonFormat,
+    ) -> Cow<'m, crate::json_format::JsonFormat> {
+        if self.format_package_lock {
+            Cow::Borrowed(root_format)
+        } else {
+            Cow::Owned(crate::json_format::JsonFormat::compact())
+        }
     }
 }
 
@@ -281,6 +293,14 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
             ConfigValue::Invalid { .. } => None,
         });
 
+    let format_package_lock = resolve_bool_in(
+        sink,
+        &layers,
+        "format-package-lock",
+        |l| l.format_package_lock.as_ref(),
+        true,
+    )?;
+
     let lockfile_version = layers
         .iter()
         .rev()
@@ -459,6 +479,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         release_cutoff,
         npm_major: config.npm_major,
         save,
+        format_package_lock,
         lockfile_version,
         refused_lockfile_version: refused_lockfile_version(&layers),
         config_warnings,
