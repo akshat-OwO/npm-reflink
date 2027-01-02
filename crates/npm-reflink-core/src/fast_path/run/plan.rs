@@ -254,12 +254,6 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
     ControlFlow::Continue(required_nm_roots)
 }
 
-pub(super) fn reads_only_bundlers(ctx: &RunCtx<'_>, required_nm_roots: &BTreeSet<String>) -> bool {
-    ctx.reads_bundles
-        && !ctx.plan_only
-        && (ctx.plan.unpack_skips.reads_shrinkwraps_first || ctx.updates_tree(required_nm_roots))
-}
-
 fn npm_creates_no_root_tree(ctx: &RunCtx<'_>) -> bool {
     ctx.plan.is_linked()
         && !ctx.plan.installs_at_root()

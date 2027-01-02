@@ -333,7 +333,7 @@ fn run_passes(
             let reason = IneligibleReason::NestedShrinkwrap { path };
             return Ok(ctx.emit_fallback(&reason.to_string()));
         }
-        let only_bundlers = plan::reads_only_bundlers(&ctx, &required_nm_roots);
+        let only_bundlers = rounds::reads_only_bundlers(&ctx, &required_nm_roots);
         let in_place = if only_bundlers {
             ctx.plan.keep_only(&unread);
             None

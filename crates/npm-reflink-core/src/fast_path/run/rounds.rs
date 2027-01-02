@@ -74,6 +74,12 @@ impl<'s> Rounds<'s> {
     }
 }
 
+pub(super) fn reads_only_bundlers(ctx: &RunCtx<'_>, required_nm_roots: &BTreeSet<String>) -> bool {
+    ctx.reads_bundles
+        && !ctx.plan_only
+        && (ctx.plan.unpack_skips.reads_shrinkwraps_first || ctx.updates_tree(required_nm_roots))
+}
+
 fn will_run_scripts(ctx: &RunCtx<'_>, keyed: &GitKeyed, store: &Store) -> bool {
     let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
         let resolved = match &fetch.source {
