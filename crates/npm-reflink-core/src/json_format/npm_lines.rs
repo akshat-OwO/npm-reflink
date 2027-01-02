@@ -4,15 +4,9 @@ use serde_json::{Number, Value};
 
 use super::JsonFormat;
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, SortKey, decoded_name, has_known_order, has_uncertain_order},
+    hidden_lockfile::{SW_KEY_ORDER, SortKey},
     js_text::js_number,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TextMismatch {
-    Rewritable,
-    OrderAmongUnusualKeys,
-}
 
 struct OpenValue<'t> {
     last: Option<SortKey<'t>>,
@@ -25,18 +19,7 @@ struct Reader<'t> {
 }
 
 impl JsonFormat {
-    pub(crate) fn mismatch(&self, text: &str) -> Option<TextMismatch> {
-        if self.is_written_by_npm(text) {
-            return None;
-        }
-        Some(if has_uncertain_order(text, SW_KEY_ORDER) {
-            TextMismatch::OrderAmongUnusualKeys
-        } else {
-            TextMismatch::Rewritable
-        })
-    }
-
-    fn is_written_by_npm(&self, text: &str) -> bool {
+    pub(crate) fn matches_text(&self, text: &str) -> bool {
         if self.is_compact() {
             return self.compare_compact(text).is_some();
         }
@@ -83,13 +66,14 @@ impl JsonFormat {
                     } else {
                         let name = reader.compact_name()?;
                         let is_object = reader.rest.starts_with('{');
-                        if reader.is_plain || has_known_order(&name) {
-                            let key = SortKey::new(name, is_object, SW_KEY_ORDER);
-                            if last.as_ref().is_some_and(|prev| prev >= &key) {
-                                return None;
-                            }
-                            *last = Some(key);
+                        let key = SortKey::new(name, is_object, SW_KEY_ORDER);
+                        if last
+                            .as_ref()
+                            .is_some_and(|prev| key_out_of_order(prev, &key))
+                        {
+                            return None;
                         }
+                        *last = Some(key);
                         *expect_next = false;
                         reader.read_compact_value()?
                     }
@@ -158,13 +142,15 @@ impl JsonFormat {
                 parent.is_empty = false;
                 if let Some(name) = reader.name()? {
                     let is_object = reader.rest.starts_with('{');
-                    if reader.is_plain || has_known_order(&name) {
-                        let key = SortKey::new(name, is_object, SW_KEY_ORDER);
-                        if parent.last.as_ref().is_some_and(|last| last >= &key) {
-                            return None;
-                        }
-                        parent.last = Some(key);
+                    let key = SortKey::new(name, is_object, SW_KEY_ORDER);
+                    if parent
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| key_out_of_order(last, &key))
+                    {
+                        return None;
                     }
+                    parent.last = Some(key);
                 }
                 if reader.opens_value(newline) {
                     reader.skip(1 + newline.len());
@@ -312,6 +298,21 @@ fn is_escaped_as_by_npm(text: &str) -> bool {
     serde_json::from_str::<Value>(text)
         .and_then(|value| serde_json::to_string(&value))
         .is_ok_and(|written| written == text)
+}
+
+fn key_out_of_order(prev: &SortKey<'_>, next: &SortKey<'_>) -> bool {
+    match prev.cmp(next) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => prev.name == next.name,
+        std::cmp::Ordering::Less => false,
+    }
+}
+
+fn decoded_name(quoted: &str) -> Option<Cow<'_, str>> {
+    if quoted.contains('\\') {
+        return serde_json::from_str(quoted).ok().map(Cow::Owned);
+    }
+    quoted.get(1..quoted.len() - 1).map(Cow::Borrowed)
 }
 
 fn is_plain(text: &str) -> bool {

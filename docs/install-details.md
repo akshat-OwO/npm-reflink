@@ -239,7 +239,7 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 - Building a package with `binding.gyp` and no install script sets `hasInstallScript`. [Linked folders](#folders-npm-builds-with-node-gyp) have their own rule.
 - `npm install` saves the root's `dev`, `optional`, `devOptional`, `peer` and `extraneous` flags in both lockfiles. With `--no-save` the Hidden Lockfile keeps the flags npm loaded, even when it calculated new ones.
 - The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
-- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Only npm's collation knows where a key that isn't plain ASCII belongs, such as the folder name `packages/é`. Both lockfiles keep such a key where the source lockfile has it. If the file has such a key and other keys anywhere in it are out of order, another tool may have sorted it, so `npm install` leaves the file to npm.
+- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Keys are sorted with English (`en`) collation, using a byte table for plain ASCII keys and ICU collation whenever a key contains non-ASCII or control characters.
 - Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
 
 ### Dependency flags

@@ -6,8 +6,7 @@ use crate::{
     eligibility::Plan,
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenLockfileError, SW_KEY_ORDER, SkipEntries,
-        hidden_lockfile_format, hidden_lockfile_needs_format, is_tree_up_to_date,
-        stringify_nice_like,
+        hidden_lockfile_format, hidden_lockfile_needs_format, is_tree_up_to_date, stringify_nice,
     },
     json_format::JsonFormat,
     lockfile::ProjectManifests,
@@ -43,8 +42,7 @@ pub fn rewrite_hidden_lockfile_format(
             path: path.clone(),
             source,
         })?;
-    let rendered = stringify_nice_like(
-        &text,
+    let rendered = stringify_nice(
         &value,
         SW_KEY_ORDER,
         &hidden_lockfile_format(plan, manifests),
@@ -89,8 +87,7 @@ pub(crate) fn keep_listed_skips(
             }
         }
     }
-    stringify_nice_like(
-        &formatted,
+    stringify_nice(
         &kept,
         SW_KEY_ORDER,
         &hidden_lockfile_format(plan, manifests),

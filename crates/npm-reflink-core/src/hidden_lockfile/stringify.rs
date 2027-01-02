@@ -1,27 +1,41 @@
-use std::{borrow::Cow, cmp::Ordering};
+use std::{borrow::Cow, cmp::Ordering, sync::OnceLock};
 
+use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences, options::CollatorOptions};
 use serde_json::Value;
 
 use crate::{
-    hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER, SourceOrder},
+    hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER},
     js_text::js_number,
     json_format::JsonFormat,
 };
 
 pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = without_shared_start(a, b);
-    let mut ai = a.chars();
-    let mut bi = b.chars();
+    let (a_tail, b_tail) = without_shared_start(a, b);
+    let mut ai = a_tail.bytes();
+    let mut bi = b_tail.bytes();
     let mut first_case_diff: Option<Ordering> = None;
 
     loop {
         match (ai.next(), bi.next()) {
             (None, None) => return first_case_diff.unwrap_or(Ordering::Equal),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
+            (None, Some(bc)) => {
+                if !is_printable_ascii(bc) {
+                    return icu_en_cmp(a, b);
+                }
+                return Ordering::Less;
+            }
+            (Some(ac), None) => {
+                if !is_printable_ascii(ac) {
+                    return icu_en_cmp(a, b);
+                }
+                return Ordering::Greater;
+            }
             (Some(ac), Some(bc)) => {
-                let aw = en_primary_weight(ac);
-                let bw = en_primary_weight(bc);
+                if !is_printable_ascii(ac) || !is_printable_ascii(bc) {
+                    return icu_en_cmp(a, b);
+                }
+                let aw = ASCII_EN_PRIMARY[ac as usize];
+                let bw = ASCII_EN_PRIMARY[bc as usize];
                 if aw != bw {
                     return aw.cmp(&bw);
                 }
@@ -34,6 +48,23 @@ pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
                 }
             }
         }
+    }
+}
+
+fn is_printable_ascii(byte: u8) -> bool {
+    matches!(byte, b' '..=b'~')
+}
+
+#[cold]
+#[inline(never)]
+fn icu_en_cmp(a: &str, b: &str) -> Ordering {
+    static COLLATOR: OnceLock<Option<CollatorBorrowed<'static>>> = OnceLock::new();
+    let collator = COLLATOR.get_or_init(|| {
+        Collator::try_new(CollatorPreferences::default(), CollatorOptions::default()).ok()
+    });
+    match collator {
+        Some(collator) => collator.compare(a, b),
+        None => a.cmp(b),
     }
 }
 
@@ -70,24 +101,7 @@ const fn build_ascii_en_primary() -> [u16; 128] {
     table
 }
 
-fn en_primary_weight(c: char) -> u32 {
-    if c.is_ascii() {
-        u32::from(ASCII_EN_PRIMARY[c as usize])
-    } else {
-        0x100 + (c as u32)
-    }
-}
-
 pub(crate) fn stringify_nice(
-    value: &Value,
-    pref_keys: &[&str],
-    format: &JsonFormat,
-) -> Result<String, HiddenLockfileError> {
-    stringify_nice_like("", value, pref_keys, format)
-}
-
-pub(crate) fn stringify_nice_like(
-    source: &str,
     value: &Value,
     pref_keys: &[&str],
     format: &JsonFormat,
@@ -101,14 +115,12 @@ pub(crate) fn stringify_nice_like(
         pref_keys,
         compact: format.is_compact(),
     };
-    let order = SourceOrder::of(source, pref_keys);
-    write_nice_value(&mut out, value, &style, Some(&order), 0)?;
+    write_nice_value(&mut out, value, &style, 0)?;
     out.push_str(newline);
     Ok(out)
 }
 
 pub(crate) fn stringify_nice_nested(
-    source: &str,
     value: &Value,
     pref_keys: &[&str],
     format: &JsonFormat,
@@ -123,8 +135,7 @@ pub(crate) fn stringify_nice_nested(
         pref_keys,
         compact: format.is_compact(),
     };
-    let order = SourceOrder::of(source, pref_keys);
-    write_nice_value(&mut out, value, &style, Some(&order), depth)?;
+    write_nice_value(&mut out, value, &style, depth)?;
     Ok(out)
 }
 
@@ -139,7 +150,6 @@ fn write_nice_value(
     out: &mut String,
     value: &Value,
     style: &Style<'_>,
-    order: Option<&SourceOrder>,
     depth: usize,
 ) -> Result<(), HiddenLockfileError> {
     match value {
@@ -161,7 +171,7 @@ fn write_nice_value(
             out.push('[');
             if style.compact {
                 for (idx, item) in items.iter().enumerate() {
-                    write_nice_value(out, item, style, None, depth + 1)?;
+                    write_nice_value(out, item, style, depth + 1)?;
                     if idx + 1 < items.len() {
                         out.push(',');
                     }
@@ -173,7 +183,7 @@ fn write_nice_value(
             let child_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
                 push_indent(out, style.indent, child_depth);
-                write_nice_value(out, item, style, None, child_depth)?;
+                write_nice_value(out, item, style, child_depth)?;
                 if idx + 1 < items.len() {
                     out.push(',');
                 }
@@ -192,10 +202,7 @@ fn write_nice_value(
                 .iter()
                 .map(|(k, v)| (SortKey::new(k, v.is_object(), style.pref_keys), v))
                 .collect();
-            match order {
-                Some(order) => entries = order.arrange(entries),
-                None => entries.sort_by(|(a, _), (b, _)| a.cmp(b)),
-            }
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
 
             out.push('{');
             if style.compact {
@@ -204,8 +211,7 @@ fn write_nice_value(
                         .map_err(|source| HiddenLockfileError::Serialize { source })?;
                     out.push_str(&key_json);
                     out.push(':');
-                    let inner = order.and_then(|order| order.inner(&key.name));
-                    write_nice_value(out, v, style, inner, depth + 1)?;
+                    write_nice_value(out, v, style, depth + 1)?;
                     if idx + 1 < entries.len() {
                         out.push(',');
                     }
@@ -221,8 +227,7 @@ fn write_nice_value(
                     .map_err(|source| HiddenLockfileError::Serialize { source })?;
                 out.push_str(&key_json);
                 out.push_str(": ");
-                let inner = order.and_then(|order| order.inner(&key.name));
-                write_nice_value(out, v, style, inner, child_depth)?;
+                write_nice_value(out, v, style, child_depth)?;
                 if idx + 1 < entries.len() {
                     out.push(',');
                 }
@@ -267,7 +272,7 @@ fn nice_entry_cmp(
 pub(crate) struct SortKey<'t> {
     index: Option<u32>,
     preference: usize,
-    pub(super) is_object: bool,
+    is_object: bool,
     pub(crate) name: Cow<'t, str>,
 }
 

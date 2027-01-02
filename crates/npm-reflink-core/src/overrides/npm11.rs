@@ -54,7 +54,10 @@ impl<'a, 't> Loader<'a, 't> {
                 continue;
             }
             for edge in &self.nodes[resolved].edges {
-                if let Some(rule) = self.tree.edge_rule(Some(ctx), edge.name, edge.raw_spec).ok()?
+                if let Some(rule) = self
+                    .tree
+                    .edge_rule(Some(ctx), edge.name, edge.raw_spec)
+                    .ok()?
                     && self.tree.sets[rule].name == edge.name
                 {
                     return Some(true);
@@ -323,7 +326,9 @@ pub(super) fn npm11_load_contexts<'a>(
         if !fs_child && !loc.starts_with("node_modules/") && !is_in_folder(loc, &folders) {
             return None;
         }
-        let parent = *loader.index.get(crate::eligibility::parent_resolve_dir(loc))?;
+        let parent = *loader
+            .index
+            .get(crate::eligibility::parent_resolve_dir(loc))?;
         let id = loader.nodes.len();
         loader.nodes.push(LoadedNode {
             loc,
@@ -363,7 +368,9 @@ pub(super) fn npm11_load_contexts<'a>(
         let Some(&target_id) = loader.index.get(target_loc) else {
             return None;
         };
-        let parent = *loader.index.get(crate::eligibility::parent_resolve_dir(loc))?;
+        let parent = *loader
+            .index
+            .get(crate::eligibility::parent_resolve_dir(loc))?;
         let name = loc.rsplit_once("node_modules/").map(|(_, name)| name)?;
         let id = loader.nodes.len();
         loader.nodes.push(LoadedNode {

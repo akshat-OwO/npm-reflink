@@ -309,10 +309,7 @@ fn an_unneeded_package_in_a_cycle_resolves_again_as_in_npm() {
         "{raw}"
     );
     let cycle_lock = serde_json::to_string_pretty(&lock).unwrap();
-    let with_override = app(
-        json!({ "f": ">=1.0.0" }),
-        json!({ "e": { "e": "1.5.0" } }),
-    );
+    let with_override = app(json!({ "f": ">=1.0.0" }), json!({ "e": { "e": "1.5.0" } }));
     both.write("package.json", &with_override.to_string());
     both.write("package-lock.json", &cycle_lock);
     for dir in [&both.vanilla, &both.hooked] {

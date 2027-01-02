@@ -14,7 +14,7 @@ pub(crate) use top_entry::raw::json_tokens_eq;
 
 use self::json_scan::Member;
 pub(crate) use self::{
-    json_scan::{object_members, scan_string, skip_ws},
+    json_scan::{object_members, skip_ws},
     lockfile_edit::{SavedHeader, edit_lockfile_bins, edit_lockfile_entries, name_from_folder},
     still_bundled::comes_back_with_its_bundler,
     top_entry::{
