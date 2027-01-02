@@ -325,7 +325,9 @@ fn an_install_replaces_what_npm_replaces_without_a_sha512() {
     lock["packages"]["node_modules/pinned"]["integrity"] = mixed.as_str().into();
     fs::write(&lock_path, lock.to_string()).unwrap();
     for name in ["bare", "old", "plain", "pinned"] {
-        fs::create_dir_all(p.dir.join("node_modules").join(name)).unwrap();
+        let package = p.dir.join("node_modules").join(name);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("package.json"), "{}").unwrap();
     }
     assert!(matches!(p.evaluate().0, Eligibility::Ineligible(_)));
     let (decision, _) = p.evaluate_command("install", &p.dirs());
@@ -334,7 +336,6 @@ fn an_install_replaces_what_npm_replaces_without_a_sha512() {
     };
     assert_eq!(plan.without_sha512.len(), 4);
     assert!(!plan.without_sha512.contains_key("node_modules/pinned"));
-
     let [old, mixed, sha1] = [&old, &mixed, &sha1].map(|integrity| Some(integrity.as_str()));
     for (case, name, field, value) in [
         ("kept: the tree has more", "old", "integrity", mixed),

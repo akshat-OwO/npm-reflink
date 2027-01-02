@@ -249,7 +249,7 @@ fn npm_install_adds_a_package_without_a_sha512_to_an_empty_tree() {
     }
     let f = Fixture::new(vec![with_bin("sha1", LockIntegrity::Sha1)], &[]);
     let store = f.dir("store");
-    for (left, is_fast) in [(".package-lock.json", true), (".bin", false)] {
+    for left in [".package-lock.json", ".bin"] {
         let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
             let project = f.project(&format!("{kind}{left}"));
             fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
@@ -276,11 +276,7 @@ fn npm_install_adds_a_package_without_a_sha512_to_an_empty_tree() {
             .unwrap();
         assert_ok(&fast, left);
         let log = stderr_str(&fast);
-        assert_eq!(
-            log.contains("fast-path status=done"),
-            is_fast,
-            "{left}: {log}"
-        );
+        assert!(log.contains("fast-path status=done"), "{left}: {log}");
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{left}");
         assert_same_install(&vanilla, &hooked);
     }
