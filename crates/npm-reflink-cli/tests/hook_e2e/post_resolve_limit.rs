@@ -394,6 +394,90 @@ process.exitCode = 1;
 });
 "#;
 
+const FAILED_DOWNLOADS: &str = r#"
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { attachPrefetch, postResolveDownloads, settleBounded } = require(process.argv[1]);
+
+const sha1 = (text) => `sha1-${createHash('sha1').update(text).digest('base64')}`;
+const request = (name, fields) => ({
+  name,
+  location: `node_modules/${name}`,
+  resolved: `https://registry.example.test/${name}.tgz`,
+  integrity: `sha512-${Buffer.alloc(64, name).toString('base64')}`,
+  ...fields,
+});
+const queued = request('queued');
+const wrong = request('wrong-sha1', {
+  cacheOnly: true,
+  integrity: null,
+  sha1NpmIgnores: sha1('other contents'),
+});
+
+const network = () => {
+  const started = [];
+  const ask = async (spec, handler) => {
+    const name = spec.split('@')[0];
+    started.push(name);
+    if (name === 'broken') {
+      throw new Error('404');
+    }
+    if (name === 'queued') {
+      await new Promise(() => {});
+    }
+    const tarball = Object.assign(new EventEmitter(), { resume() {} });
+    const handled = handler(tarball);
+    tarball.emit('data', Buffer.from('contents'));
+    tarball.emit('end');
+    return handled;
+  };
+  return {
+    started,
+    pacote: { tarball: { stream: ask } },
+    getFetcher: (spec) => ({ tarballStream: (handler) => ask(spec, handler) }),
+  };
+};
+
+process.exitCode = 1;
+(async () => {
+  for (const failing of [wrong, request('broken')]) {
+    const { started, ...ctx } = network();
+    const h = {};
+    attachPrefetch(h);
+    const outcomes = await settleBounded(
+      [failing, queued],
+      1,
+      () => 'registry',
+      (req, release) => h.fetchIntoStore({ ...ctx, opts: {} }, {}, req, release),
+      { stopOnFailure: true },
+    );
+    assert.equal(outcomes[0].status, 'rejected', failing.name);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(started, [failing.name], 'a failed download starts another one');
+  }
+
+  const { started, ...x } = network();
+  Object.assign(x, {
+    resolveInflight: new Map(),
+    resolvePrefetched: new Set(),
+    ensureClient: () => ({ request: async () => ({ ok: true }) }),
+  });
+  const downloads = postResolveDownloads(x, { options: {} }, new Map(), false);
+  assert.equal(downloads.start([wrong, queued]), null);
+  assert.equal(
+    await downloads.stored([wrong, queued]),
+    `${wrong.location} failed to download`,
+    'a sha1 npm ignores is not compared after npm resolves',
+  );
+  assert.deepEqual(started, [wrong.name, queued.name]);
+  process.exitCode = 0;
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
 #[cfg(test)]
 fn run_script(script: &str) {
     let out = Command::new("node")
@@ -433,4 +517,9 @@ fn a_second_run_reuses_downloads_and_unpacks_its_own_early() {
 #[test]
 fn a_held_packument_never_answers_a_request_for_full_metadata() {
     run_script(HELD_PACKUMENT);
+}
+
+#[test]
+fn a_failed_download_frees_no_lane_and_is_noticed_at_once() {
+    run_script(FAILED_DOWNLOADS);
 }

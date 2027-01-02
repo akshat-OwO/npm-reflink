@@ -208,6 +208,8 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "is_false")]
     pub post_resolve: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub reads_installed_tree: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub rules_out_linked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_unchanged: Option<Box<IfUnchanged>>,
@@ -309,6 +311,7 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            reads_installed_tree: false,
             rules_out_linked: false,
             if_unchanged: None,
             installs_if_confirmed: false,
@@ -378,6 +381,7 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            reads_installed_tree: false,
             rules_out_linked: false,
             if_unchanged: None,
             installs_if_confirmed: false,
@@ -441,6 +445,7 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            reads_installed_tree: false,
             rules_out_linked: false,
             if_unchanged: None,
             installs_if_confirmed: false,

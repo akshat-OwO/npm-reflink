@@ -27,3 +27,18 @@ pub use self::{
     hoisted::{Reconcile, plan_reconcile},
     linked::{LinkedReconcile, plan_linked_reconcile, stale_bins},
 };
+
+const NO_HIDDEN_LOCKFILE: &str = "node_modules has no Hidden Lockfile";
+const OLD_HIDDEN_LOCKFILE: &str = "the Hidden Lockfile is older than lockfileVersion 3";
+const NOTHING_TO_CHANGE: &str = "nothing to change, but the tree isn't up to date";
+const TREE_DIFFERS: &str = "node_modules doesn't match its Hidden Lockfile";
+
+pub(crate) fn npm_reads_the_tree_from_disk(why: &str) -> bool {
+    [
+        NO_HIDDEN_LOCKFILE,
+        OLD_HIDDEN_LOCKFILE,
+        NOTHING_TO_CHANGE,
+        TREE_DIFFERS,
+    ]
+    .contains(&why)
+}

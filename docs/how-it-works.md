@@ -78,7 +78,7 @@ Both paths verify integrity and populate the store. Direct downloads check SHA-5
 
 While downloads continue, the binary stages symlinks and packages beside `node_modules`. It skips staging for workspaces with active install scripts. After the final download it checks the plan again, keeps matching paths and modes, and fills any gaps before the swap.
 
-A failed fetch leaves error reporting to npm. This includes a 404, rejected login, checksum mismatch or untrusted certificate. Before a swap, the hook cleans up only announced staging trees if the binary crashes or times out. Once a swap starts, it waits for completion.
+A failed fetch leaves error reporting to npm. This includes a 404, rejected login, checksum mismatch or untrusted certificate. The fallback starts at the first failure, except in projects with Git dependencies, where it waits for the whole round. Downloads already running continue, and npm waits for them and doesn't request them again. Before a swap, the hook cleans up only announced staging trees if the binary crashes or times out. Once a swap starts, it waits for completion.
 
 Set `NPM_REFLINK_PREFETCH=0` to let npm handle missing packages.
 
@@ -93,6 +93,7 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
   - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once. The hook keeps the locked versions of each packument in memory until npm exits, so a fallback doesn't request it again.
 - As soon as npm's cache has such a tarball, a worker unpacks it into the Package Store while the others still download. An unpack that fails doesn't fail the install: the Fast-Path unpacks what is missing later.
 - The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
+- Without `resolved`, npm accepts a tarball that matches the packument's SHA-512 even if the lockfile's `sha1-` belongs to other contents. The Fast-Path leaves such an entry to npm. The hook asks for entries with a `sha1-` npm doesn't compare first and hashes each one as it arrives, so the install can fall back before the other downloads finish.
 
 This happens on `npm ci` and `npm install`, including projects with Git dependencies. It also happens after npm resolves the tree.
 
