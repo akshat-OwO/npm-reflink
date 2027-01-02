@@ -362,6 +362,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
         counted_as_changed,
         bin_dirs,
         reread_at: newer_workspace.then_some(checked_at),
+        missing_on_disk: unshipped.locs.into_iter().map(str::to_owned).collect(),
     };
     true
 }

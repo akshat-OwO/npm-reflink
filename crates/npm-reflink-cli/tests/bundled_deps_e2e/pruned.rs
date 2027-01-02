@@ -505,6 +505,7 @@ pub(super) enum Step {
     CiFromLockfile(fn(&mut Value)),
     CiOfOldPackages(fn(&mut Value)),
     Add(&'static str),
+    AddDev(&'static str),
     Override(&'static str, &'static str),
     Remove(&'static str),
     RemoveWithLockfile(&'static str),
@@ -541,6 +542,9 @@ pub(super) fn assert_installs_match_npm(
         let case = format!("{case}, step {index}: {step:?}");
         if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
+        }
+        if let Step::AddDev(name) = step {
+            pkg["devDependencies"][name] = json!("1.0.0");
         }
         if let Step::Override(name, version) = step {
             pkg["overrides"][name] = json!(version);

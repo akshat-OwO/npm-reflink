@@ -202,6 +202,8 @@ A lockfile can list a package in a bundle that the tarball never shipped. npm le
 
 npm decides again which packages a bundle holds after it has left out skipped optional packages. An `inBundle` mark can therefore differ between `package-lock.json` and the Hidden Lockfile. The Fast-Path computes the marks of the Hidden Lockfile the same way.
 
+When an install leaves a bundler in place, npm moves the packages that were in its bundle over from the installed tree, with their dependency flags from there. A package that only now becomes part of the bundle, for example because another package was removed, gets its flags from the new tree. The Fast-Path does the same. If a bundled package in the Hidden Lockfile has no folder, npm ignores that lockfile and computes the flags of the installed tree from nothing. The Fast-Path then does so too, without the missing package.
+
 Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
 
 A lockfile can list a bundled package that the tarball lacks. When only the bundle needs it, npm doesn't install or count it and keeps its lockfile entries unchanged. The Fast-Path does the same unless the entry lists an install script or npm would correct its dependency flags.

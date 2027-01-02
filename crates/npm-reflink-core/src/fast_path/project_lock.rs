@@ -20,7 +20,7 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::npm_runs_ignored_prepare,
     },
-    hidden_lockfile::noop_tree_state,
+    hidden_lockfile::{NoopTree, noop_tree_state},
     policy::Policy,
     store::Store,
     umask::Umask,
@@ -105,10 +105,10 @@ pub(crate) fn revalidate_under_lock(
         .flatten();
     let mut with_installed_bundles = noop_tree
         .as_ref()
-        .is_some_and(|tree| tree.installed_bundles_differ)
+        .is_some_and(NoopTree::may_change_bundles)
         .then(|| plan.clone());
     if let (Some(plan), Some(tree)) = (&mut with_installed_bundles, &noop_tree) {
-        plan.use_reread_licenses(&tree.bundle_licenses, None);
+        plan.use_reread_tree(tree);
         plan.use_installed_bundles(&opts.cwd, lockfile_raw, manifests, None)
             .map_err(FastPathError::InstalledBundles)?;
     }

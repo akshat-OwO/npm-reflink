@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    eligibility::evaluate::Packages, hidden_lockfile::HIDDEN_LOCKFILE_REL, ideal_tree::FlagGraph,
+    eligibility::evaluate::Packages,
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, NoopTree},
 };
 
 static NONE_REPLACED: BTreeSet<&str> = BTreeSet::new();
@@ -52,7 +53,7 @@ impl Plan {
         self.bundled_nodes_except(&NONE_REPLACED)
     }
 
-    fn bundled_nodes_except<'p>(
+    pub(super) fn bundled_nodes_except<'p>(
         &'p self,
         replaced: &'p BTreeSet<&str>,
     ) -> impl Iterator<Item = &'p PlannedNode> {
@@ -64,6 +65,11 @@ impl Plan {
     pub(crate) fn keeps_bundles(&self, replaced: &BTreeSet<&str>) -> bool {
         self.recomputed.bundle_walk.is_some()
             && self.bundled_nodes_except(replaced).next().is_some()
+    }
+
+    pub(crate) fn use_reread_tree(&mut self, tree: &NoopTree) {
+        self.use_reread_licenses(&tree.bundle_licenses, None);
+        self.recomputed.missing_on_disk = tree.missing_on_disk.clone();
     }
 
     pub(crate) fn use_reread_licenses(
@@ -96,6 +102,7 @@ impl Plan {
             fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).map_err(|err| err.to_string())?;
         if !self.recomputed.skipped_registry_bundle
             && updated_in_place.is_none()
+            && self.recomputed.missing_on_disk.is_empty()
             && self.keeps_both_lockfiles(&hidden_raw, lockfile_raw)
         {
             self.recomputed.flags.clear();
@@ -119,6 +126,7 @@ impl Plan {
             .map(|(loc, entry)| (loc.to_string(), DepFlags::of_entry(entry)))
             .collect();
         let walks_tree = updated_in_place.is_some() && self.keeps_bundles(replaced)
+            || !self.recomputed.missing_on_disk.is_empty()
             || self.bundle_flags_differ(installed);
         let (bundled, walked) = if walks_tree {
             self.installed_bundle_flags(cwd, hidden, &lockfile, manifests, replaced)
@@ -353,113 +361,6 @@ impl Plan {
                     || self.recomputed.read_from_disk.contains(&node.path);
                 is_recorded.then(|| (node.path.clone(), fields))
             })
-            .collect()
-    }
-
-    fn installed_bundle_flags(
-        &self,
-        cwd: &Path,
-        hidden: Lockfile<'_>,
-        lockfile: &Lockfile<'_>,
-        manifests: &ProjectManifests<'_>,
-        replaced: &BTreeSet<&str>,
-    ) -> (BTreeMap<String, DepFlags>, BTreeMap<String, DepFlags>) {
-        let (Some(walk), Some(mut packages), Some(current)) = (
-            self.recomputed.bundle_walk,
-            hidden.packages,
-            &lockfile.packages,
-        ) else {
-            return Default::default();
-        };
-        for (loc, entry) in current {
-            if !is_inside_node_modules(loc) {
-                packages.insert(loc.clone(), entry.clone());
-            }
-        }
-        let packages = packages;
-        let workspace_paths: BTreeSet<String> = manifests.workspaces.keys().cloned().collect();
-        let legacy_peer_deps = self.legacy_peer_deps;
-        let resets = !workspace_paths.is_empty()
-            || packages.get("").is_some_and(|root| {
-                let workspaces = fallback_workspaces(&packages, root, manifests, Some(cwd));
-                root_differs_from_lockfile(root, manifests, &workspaces, legacy_peer_deps, false)
-            });
-        let edges = build_lockfile_graph(&packages, &workspace_paths, legacy_peer_deps).raw_edges;
-        let edge_names = EdgeNames {
-            cwd: Some(cwd),
-            manifests,
-            workspace_paths: &workspace_paths,
-            legacy_peer_deps,
-            key_orders: (!self.recomputed.key_orders.is_empty())
-                .then_some(&self.recomputed.key_orders),
-        };
-        let names_in_order = |loc, entry| edge_names.of(loc, entry);
-        let mut graph = FlagGraph::new(&packages, &edges, &workspace_paths, &names_in_order);
-        let flags = if resets {
-            graph.calc_before_and_after_workspaces(walk)
-        } else {
-            graph.calc_recorded(walk)
-        };
-        let installed = self
-            .bundled_nodes_except(replaced)
-            .filter_map(|node| Some((node.path.clone(), flags[graph.index_of(&node.path)?])))
-            .collect();
-        if !self.recomputed.forgets_skipped || self.unpack_skips.skipped_after_unpacking.is_empty()
-        {
-            return (installed, BTreeMap::new());
-        }
-        let walked = self.walked_from_skipped_bundlers(
-            &installed,
-            current.clone(),
-            &lockfile.package_order,
-            &edge_names,
-            walk,
-        );
-        (installed, walked)
-    }
-
-    fn walked_from_skipped_bundlers(
-        &self,
-        installed: &BTreeMap<String, DepFlags>,
-        mut packages: Packages<'_>,
-        package_order: &[Cow<'_, str>],
-        edge_names: &EdgeNames<'_>,
-        walk: FlagWalk,
-    ) -> BTreeMap<String, DepFlags> {
-        let known = [
-            &self.recomputed.flags,
-            &self.recomputed.changed_by_loading,
-            installed,
-        ];
-        for (loc, flags) in known.into_iter().flatten() {
-            if let Some(entry) = packages.get_mut(loc.as_str()) {
-                flags.apply(entry);
-            }
-        }
-        let packages = packages;
-        let workspace_paths = edge_names.workspace_paths;
-        let edges =
-            build_lockfile_graph(&packages, workspace_paths, self.legacy_peer_deps).raw_edges;
-        let names_in_order = |loc, entry| edge_names.of(loc, entry);
-        let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
-        let before = graph.recorded(walk);
-        let mut flags = before.clone();
-        let skipped = &self.unpack_skips.skipped_after_unpacking;
-        walk_skipped_bundlers(
-            &graph,
-            &packages,
-            skipped,
-            &self.recomputed.bundle_order,
-            package_order,
-            &mut flags,
-            walk,
-        );
-        packages
-            .keys()
-            .filter(|loc| is_inside_node_modules(loc))
-            .filter_map(|loc| Some((loc, graph.index_of(loc)?)))
-            .filter(|&(_, at)| !flags[at].saves_like(before[at]))
-            .map(|(loc, at)| (loc.to_string(), flags[at]))
             .collect()
     }
 }

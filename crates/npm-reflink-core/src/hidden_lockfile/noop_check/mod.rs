@@ -40,6 +40,13 @@ pub(crate) struct NoopTree {
     pub(crate) counted_as_changed: usize,
     pub(crate) bin_dirs: BTreeSet<String>,
     pub(crate) reread_at: Option<SystemTime>,
+    pub(crate) missing_on_disk: BTreeSet<String>,
+}
+
+impl NoopTree {
+    pub(crate) fn may_change_bundles(&self) -> bool {
+        self.installed_bundles_differ || !self.missing_on_disk.is_empty()
+    }
 }
 
 impl HiddenEntries {
@@ -66,6 +73,7 @@ pub(crate) fn noop_tree_state(
         counted_as_changed: 0,
         bin_dirs: BTreeSet::new(),
         reread_at: None,
+        missing_on_disk: BTreeSet::new(),
     };
     let up_to_date = match plan.linked.as_ref() {
         Some(linked) => is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries),

@@ -147,6 +147,16 @@ pub(super) fn answer_if_unchanged(
     if tree.installed_bundles_differ {
         return None;
     }
+    if tree.may_change_bundles() {
+        let mut reread = ctx.plan.clone();
+        reread.use_reread_tree(&tree);
+        reread
+            .use_installed_bundles(cwd, &ctx.lockfile_raw, &ctx.manifests, None)
+            .ok()?;
+        if !reread.recomputed.is_in_hidden_lockfile {
+            return None;
+        }
+    }
     let result = build_noop_or_fallback(
         &opts,
         &ctx.plan,
