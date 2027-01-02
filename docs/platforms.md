@@ -117,6 +117,7 @@ Added execute bits persist. For example, after `electron-builder` makes `7za` ex
 | Limitation | What to do |
 | --- | --- |
 | npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there. See [IDEs and CI](usage.md#ides-and-ci). |
+| Starting `node` in a folder whose `package.json` isn't valid JSON fails with `Invalid package config` (including inside an install script that overwrites its own `package.json`), because Node reads that file before loading any `--require` from `NODE_OPTIONS`. | Unset `NODE_OPTIONS` for that command, or run plain npm without the hook. |
 | A restored built dependency skips what its scripts wrote outside the package, such as the browser Cypress or Puppeteer downloads into `~/.cache`. | Run the package's own install command, or set `NPM_REFLINK_BUILD_CACHE=0`. |
 | The first install that uses a damaged Store Entry installs the damage, where npm would recover. npm-reflink checks the entries once no install has used the store for 5 seconds, so installs before that can get the damage too, and a container that ends sooner isn't checked. Later installs get a sound copy. | Run `npm ci` again in the project the [warning](usage.md#damaged-packages-in-the-store) names. |
 | A store on another filesystem than your projects means copies, not clones or hardlinks. | Set `NPM_REFLINK_DIR` to a folder on the same filesystem as your projects. |
