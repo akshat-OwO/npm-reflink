@@ -155,20 +155,88 @@ fn a_link_passes_overrides_on_only_where_npm_does() {
 }
 
 #[test]
-fn a_package_below_a_link_is_left_to_npm() {
+fn a_package_below_a_link_is_left_out() {
     let packages = r#"{
         "": { "dependencies": { "lib": "file:lib" } },
         "lib": { "version": "1.0.0", "dependencies": { "o": "1" } },
         "node_modules/lib/node_modules/o": { "version": "1.0.0" },
         "node_modules/lib": { "resolved": "lib", "link": true }
     }"#;
-    let loaded = load(
-        runtime(OverrideConflictMode::Semantic),
+    assert_contexts(
+        OverrideConflictMode::Semantic,
         packages,
         r#"{ "o": "1.0.0" }"#,
+        &[("lib", ""), ("lib", "")],
     );
-    assert!(
-        matches!(loaded, Err(IneligibleReason::UnsupportedOverride { .. })),
-        "{loaded:?}"
+}
+
+#[test]
+fn a_link_without_a_folder_is_left_out() {
+    let packages = r#"{
+        "": { "dependencies": { "lib": "file:lib", "a": "1" } },
+        "node_modules/a": { "version": "1.0.0" },
+        "node_modules/lib": { "resolved": "lib", "link": true }
+    }"#;
+    assert_contexts(
+        OverrideConflictMode::Semantic,
+        packages,
+        r#"{ "a": "1.0.0" }"#,
+        &[("a", "a")],
+    );
+}
+
+#[test]
+fn a_rule_with_a_range_is_compared_with_any_spec_as_npm_does() {
+    let applies = |spec: &str| {
+        let packages = format!(
+            r#"{{
+                "": {{ "dependencies": {{ "p": "1" }} }},
+                "node_modules/p": {{ "version": "1.0.0", "dependencies": {{ "a": "{spec}" }} }},
+                "node_modules/a": {{ "version": "1.0.0" }}
+            }}"#
+        );
+        let semantic = runtime(OverrideConflictMode::Semantic);
+        let loaded = load(semantic, &packages, r#"{ "a@^1.0.0": "^2.0.0" }"#).unwrap();
+        loaded[0] == ("a".to_owned(), "a@^1.0.0".to_owned())
+    };
+    for spec in [
+        "latest",
+        "file:../a",
+        "./a",
+        "o/r/a",
+        "https://example.com/a.tgz",
+        "npm:b@latest",
+        "npm:b@1",
+        "*",
+        "",
+        "o/r#semver:^1.0.0",
+        "git+https://example.com/r.git#semver:%5E1.0.0",
+    ] {
+        assert!(applies(spec), "{spec}");
+    }
+    for spec in [
+        "o/r",
+        "github:o/r#main",
+        "git+ssh://git@github.com/o/r.git#semver:^2.0.0",
+        "npm:b@2",
+        "^2.0.0",
+    ] {
+        assert!(!applies(spec), "{spec}");
+    }
+}
+
+#[test]
+fn a_folder_outside_the_project_adopts_a_package_listed_before_it() {
+    assert_contexts(
+        OverrideConflictMode::Semantic,
+        r#"{
+            "": { "dependencies": { "out": "file:../out" } },
+            "node_modules/c": { "version": "1.0.0" },
+            "../out/node_modules/f": { "version": "1.0.0", "dependencies": { "c": "1" } },
+            "../out": { "version": "1.0.0", "dependencies": { "f": "1" } },
+            "node_modules/out": { "resolved": "../out", "link": true }
+        }"#,
+        r#"{ "f": "1.0.0" }"#,
+        &[("../out", ""), ("../out/f", "f"), ("out", "")],
     );
 }

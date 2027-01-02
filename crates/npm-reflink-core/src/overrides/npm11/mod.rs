@@ -50,9 +50,11 @@ pub(super) fn npm11_load_contexts<'a>(
     }
 
     for (loc, entry) in links {
-        let target = resolve_link_target(packages, entry)
-            .and_then(|target| loader.loaded_folder(target))
-            .ok_or_else(|| unsupported(format!("the link `{loc}` has no folder to load")))?;
+        let target =
+            resolve_link_target(packages, entry).and_then(|target| loader.loaded_folder(target));
+        let Some(target) = target else {
+            continue;
+        };
         if loader.id_of(loc).is_none() {
             loader.place(loc, Some(target))?;
             if loader.is_top(target) {
@@ -64,6 +66,7 @@ pub(super) fn npm11_load_contexts<'a>(
     let contexts = loader
         .nodes
         .iter()
+        .filter(|node| !node.is_dropped)
         .filter_map(|node| Some((node.loc, node.ctx?)))
         .collect();
     let edges = loader

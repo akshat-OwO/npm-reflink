@@ -13,6 +13,7 @@ pub(super) struct LoadedNode<'a> {
     pub(super) ctx: Context,
     parent: Option<usize>,
     is_child: bool,
+    pub(super) is_dropped: bool,
     link_target: Option<usize>,
     pub(super) edges: Vec<LoadedEdge<'a>>,
     edges_in: Vec<(usize, usize)>,
@@ -25,6 +26,7 @@ impl<'a> LoadedNode<'a> {
             ctx: None,
             parent: None,
             is_child: false,
+            is_dropped: false,
             link_target: None,
             edges: Vec::new(),
             edges_in: Vec::new(),
@@ -127,8 +129,7 @@ impl<'a, 't> Loader<'a, 't> {
             listed_in: None,
         });
         self.named.entry(name).or_default().push((from, pos));
-        self.reload_edge(from, pos, true)?;
-        self.run_steps()
+        self.attach_edge(from, pos)
     }
 
     pub(super) fn reload_edges_named(
@@ -185,11 +186,18 @@ impl<'a, 't> Loader<'a, 't> {
             self.detach_edge(id, pos)?;
         }
         for pos in attached {
-            self.nodes[id].edges[pos].is_attached = true;
-            self.reload_edge(id, pos, true)?;
-            self.run_steps()?;
+            self.attach_edge(id, pos)?;
         }
         Ok(())
+    }
+
+    fn attach_edge(&mut self, from: usize, pos: usize) -> Result<(), IneligibleReason> {
+        let ctx = self.edge_context(self.nodes[from].ctx, &self.nodes[from].edges[pos]);
+        let edge = &mut self.nodes[from].edges[pos];
+        edge.is_attached = true;
+        edge.ctx = ctx;
+        self.reload_edge(from, pos, true)?;
+        self.run_steps()
     }
 
     fn detach_edge(&mut self, from: usize, pos: usize) -> Result<(), IneligibleReason> {
@@ -259,7 +267,7 @@ impl<'a, 't> Loader<'a, 't> {
                 Step::LinkTarget { id } => {
                     if let (Some(target), Some(ctx)) =
                         (self.nodes[id].link_target, self.nodes[id].ctx)
-                        && self.link_forwards(ctx, target)?
+                        && self.link_forwards(ctx, target)
                     {
                         self.add_context(target, Some(ctx))?;
                     }
@@ -298,7 +306,7 @@ impl<'a, 't> Loader<'a, 't> {
         let node = &self.nodes[from];
         let edge = &node.edges[pos];
         let (name, old_to) = (edge.name, edge.to);
-        let ctx = self.edge_context(node.ctx, edge)?;
+        let ctx = self.edge_context(node.ctx, edge);
         self.nodes[from].edges[pos].ctx = ctx;
         if !may_move {
             return Ok(());
@@ -317,15 +325,12 @@ impl<'a, 't> Loader<'a, 't> {
         Ok(())
     }
 
-    fn edge_context(
-        &self,
-        from_ctx: Context,
-        edge: &LoadedEdge<'a>,
-    ) -> Result<Context, IneligibleReason> {
+    fn edge_context(&self, from_ctx: Context, edge: &LoadedEdge<'a>) -> Context {
         if !edge.has_rule {
-            return Ok(from_ctx);
+            return from_ctx;
         }
-        self.tree.edge_rule(from_ctx, edge.name, edge.raw_spec)
+        self.tree
+            .rule_while_loading(from_ctx, edge.name, edge.raw_spec, edge.ctx)
     }
 
     fn unlist(&mut self, from: usize, pos: usize) {
@@ -402,17 +407,17 @@ impl<'a, 't> Loader<'a, 't> {
         }
     }
 
-    fn link_forwards(&self, ctx: SetId, target: usize) -> Result<bool, IneligibleReason> {
+    fn link_forwards(&self, ctx: SetId, target: usize) -> bool {
         let forwards = match self.runtime.workspace_mode {
             WorkspaceOverrideMode::Forwarded => true,
             WorkspaceOverrideMode::Conservative => {
                 !self.workspace_paths.contains(self.nodes[target].loc)
             }
             WorkspaceOverrideMode::NotForwarded => false,
-            WorkspaceOverrideMode::UnsupportedRuntime => return Ok(true),
+            WorkspaceOverrideMode::UnsupportedRuntime => return true,
         };
         if !forwards {
-            return Ok(false);
+            return false;
         }
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = vec![target];
@@ -423,14 +428,14 @@ impl<'a, 't> Loader<'a, 't> {
             }
             for edge in self.nodes[id].edges.iter().filter(|edge| edge.is_attached) {
                 if edge.has_rule
-                    && let Some(rule) = self.edge_context(Some(ctx), edge)?
+                    && let Some(rule) = self.edge_context(Some(ctx), edge)
                     && self.tree.sets[rule].name == edge.name
                 {
-                    return Ok(true);
+                    return true;
                 }
                 stack.extend(edge.to);
             }
         }
-        Ok(false)
+        false
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+mod loading;
 mod rules;
 
 pub(super) type SetId = usize;

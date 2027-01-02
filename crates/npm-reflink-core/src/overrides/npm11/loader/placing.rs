@@ -1,5 +1,5 @@
 use super::*;
-use crate::eligibility::{is_outside_the_project, rfind_nm_sep};
+use crate::eligibility::rfind_nm_sep;
 
 impl<'a> Loader<'a, '_> {
     pub(in crate::overrides) fn is_top(&self, id: usize) -> bool {
@@ -20,11 +20,9 @@ impl<'a> Loader<'a, '_> {
     ) -> Result<usize, IneligibleReason> {
         let child = child_location(loc)
             .and_then(|(parent, name)| Some((self.loaded_folder(parent)?, name)));
-        let parent = match child {
-            Some((parent, _)) => Some(parent),
-            None if is_outside_the_project(loc) => None,
-            None => Some(self.nearest_folder(loc)),
-        };
+        let parent = child
+            .map(|(parent, _)| parent)
+            .or_else(|| self.nearest_folder(loc));
         let id = self.add_node(LoadedNode {
             parent,
             is_child: child.is_some(),
@@ -52,15 +50,15 @@ impl<'a> Loader<'a, '_> {
             .filter(|&id| self.nodes[id].link_target.is_none())
     }
 
-    fn nearest_folder(&self, loc: &str) -> usize {
+    fn nearest_folder(&self, loc: &str) -> Option<usize> {
         let mut dir = loc;
         while let Some((outer, _)) = dir.rsplit_once('/') {
             if let Some(id) = self.loaded_folder(outer) {
-                return id;
+                return Some(id);
             }
             dir = outer;
         }
-        ROOT_NODE
+        (!is_outside_the_project(loc)).then_some(ROOT_NODE)
     }
 
     fn adopt_tops(&mut self, id: usize) -> Result<(), IneligibleReason> {
@@ -69,26 +67,24 @@ impl<'a> Loader<'a, '_> {
             return Ok(());
         }
         let outer = folder_of(loc);
+        let mut dropped = Vec::new();
         for at in 0..self.tops.len() {
             let top = self.tops[at];
             let node = &self.nodes[top];
-            let Some(parent) = node.parent.filter(|_| top != id) else {
-                continue;
-            };
-            if !node.loc.starts_with(loc) {
+            if top == id || !node.loc.starts_with(loc) {
                 continue;
             }
             let is_child = child_location(node.loc).is_some_and(|(parent, _)| parent == loc);
-            let is_below =
-                folder_of(node.loc).starts_with(loc) && outer.starts_with(self.nodes[parent].loc);
+            let is_below = folder_of(node.loc).starts_with(loc)
+                && node
+                    .parent
+                    .is_none_or(|parent| outer.starts_with(self.nodes[parent].loc));
             if !is_child && !is_below {
                 continue;
             }
             if self.nodes[id].link_target.is_some() {
-                return Err(unsupported(format!(
-                    "the lockfile lists `{}` below the link `{loc}`",
-                    node.loc
-                )));
+                dropped.push(top);
+                continue;
             }
             let node = &mut self.nodes[top];
             node.parent = Some(id);
@@ -96,7 +92,24 @@ impl<'a> Loader<'a, '_> {
             self.has_adopted = true;
         }
         let nodes = &self.nodes;
-        self.tops.retain(|&top| !nodes[top].is_child);
+        self.tops
+            .retain(|&top| !nodes[top].is_child && !dropped.contains(&top));
+        dropped
+            .into_iter()
+            .try_for_each(|top| self.drop_folder(top))
+    }
+
+    fn drop_folder(&mut self, folder: usize) -> Result<(), IneligibleReason> {
+        let inside: Vec<usize> = (0..self.nodes.len())
+            .filter(|&id| self.is_within(id, folder))
+            .collect();
+        for id in inside {
+            self.index.remove(self.nodes[id].loc);
+            self.nodes[id].is_dropped = true;
+            for pos in 0..self.nodes[id].edges.len() {
+                self.detach_edge(id, pos)?;
+            }
+        }
         Ok(())
     }
 }

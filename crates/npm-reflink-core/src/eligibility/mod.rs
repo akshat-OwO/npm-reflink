@@ -53,7 +53,7 @@ use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
 use git::*;
-pub(crate) use git::{git_entry_matches, github_repository, names_git_repository};
+pub(crate) use git::{git_entry_matches, git_spec_range, github_repository, names_git_repository};
 pub(crate) use install_options::should_omit;
 use install_options::*;
 pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};

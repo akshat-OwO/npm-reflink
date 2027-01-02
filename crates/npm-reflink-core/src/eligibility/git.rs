@@ -357,6 +357,35 @@ fn hosted_repository(host: &'static str, path: &str) -> GitRepository<'static> {
     }
 }
 
+pub(crate) fn git_spec_range(spec: &str) -> Option<Option<String>> {
+    let base = spec.split_once('#').map_or(spec, |(base, _)| base);
+    let is_folder = base.trim_start().starts_with(['.', '/', '~'])
+        || (!base.contains(':') && base.matches('/').count() != 1);
+    if is_folder {
+        return None;
+    }
+    let range = git_spec_committish(spec)?
+        .split("::")
+        .filter_map(|part| part.strip_prefix("semver:"))
+        .filter_map(|range| range.split(':').next())
+        .find(|range| !range.is_empty());
+    Some(range.map(percent_decoded))
+}
+
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        let code = (first == b'%')
+            .then(|| std::str::from_utf8(tail.get(..2)?).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        bytes.push(code.unwrap_or(first));
+        rest = if code.is_some() { &tail[2..] } else { tail };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn git_spec_committish(spec: &str) -> Option<&str> {
     let spec = spec.trim();
     let base = spec.split_once('#').map_or(spec, |(base, _)| base);
