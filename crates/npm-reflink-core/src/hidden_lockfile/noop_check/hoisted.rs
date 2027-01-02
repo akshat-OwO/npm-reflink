@@ -31,7 +31,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     tree: &mut NoopTree,
 ) -> bool {
     if plan.nodes.is_empty() && plan.skipped_parent_dirs.is_empty() {
-        return is_empty_tree_up_to_date(cwd, manifests);
+        return is_empty_tree_up_to_date(cwd, manifests, &mut tree.entries);
     }
 
     let root_nm = cwd.join("node_modules");

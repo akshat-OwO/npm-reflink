@@ -71,7 +71,6 @@ async function finishFastPath(h, f, api, served = null) {
     path,
     bin,
     npmVersion,
-    spawnSync,
     ui,
     lifecycleEvents,
     npmMajor,
@@ -84,7 +83,7 @@ async function finishFastPath(h, f, api, served = null) {
     serveBuildCache,
     binPhases,
     disarmInterrupt,
-    publishedTrees,
+    rollBack,
     scriptPlan,
     added,
     saveLockfile,
@@ -218,6 +217,7 @@ async function finishFastPath(h, f, api, served = null) {
           ui.update({ done: scriptsDone, detail: `${pkg.name || item.location} ${item.event}` });
         }
         scriptsRan += 1;
+        f.linkedBins = binsLinkedBefore(item);
         let ran;
         try {
           ran = await runScript({
@@ -313,7 +313,7 @@ async function finishFastPath(h, f, api, served = null) {
         });
       } catch (buildErr) {
         disarmInterrupt();
-        rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+        rollBack();
         throw buildErr;
       }
       if (ui && scriptsRan > 0) {

@@ -10,8 +10,8 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        BUNDLED_MISMATCH_REASON, INCOMPLETE_FOLDER_REASON, NO_ROLLBACK_IDENTITY_REASON,
-        POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
+        BUNDLED_MISMATCH_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNWRITABLE_PROJECT_REASON,
         bundled::{
             BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
         },
@@ -19,9 +19,7 @@ use crate::{
         in_place::InPlace,
         is_unwritable_project_error,
         manifest_bins::registry_manifest_bins,
-        materialize::{
-            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
-        },
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -30,7 +28,7 @@ use crate::{
         publish::{
             begin_publication,
             rollback::{ROLLBACK_IDENTITY_SUPPORTED, script_plan_needs_rollback},
-            transaction::{PublishTransaction, StagedRoot, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard, is_real_dir},
             write_hidden_lockfile,
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
@@ -177,14 +175,8 @@ pub(super) fn resolve_scripts(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
     }
-    if resolved_scripts.runs_scripts()
-        && ctx
-            .linked_folders(&collect_top_nm_roots(&ctx.plan))
-            .lack_planned_entries()
-    {
-        return Ok(ControlFlow::Break(
-            ctx.emit_fallback(INCOMPLETE_FOLDER_REASON),
-        ));
+    if let Some(fallback) = ctx.leave_scripts_to_npm(&resolved_scripts) {
+        return Ok(ControlFlow::Break(fallback));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(
@@ -234,6 +226,17 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
 }
 
+pub(super) fn npm_leaves_no_root_tree(ctx: &RunCtx<'_>) -> bool {
+    let plan = &ctx.plan;
+    plan.nodes.is_empty()
+        && plan.skipped_parent_dirs.is_empty()
+        && plan
+            .linked
+            .as_ref()
+            .is_none_or(|linked| linked.workspaces.is_empty())
+        && !is_real_dir(&ctx.root_nm_abs())
+}
+
 pub(super) fn publish_empty_plan(
     ctx: &mut RunCtx<'_>,
     store: &Store,
@@ -263,6 +266,7 @@ pub(super) fn publish_empty_plan(
         &ctx.policy,
         ctx.npm_major,
         required_nm_roots,
+        ctx.unpackaged.as_ref(),
         materializer,
         store,
         &ctx.timings,
@@ -438,7 +442,7 @@ pub(super) fn stage_and_materialize<'r>(
         .collect();
     let mut staged_bins = plan_bin_links(plan)?;
     let linked_after_scripts = resolved_scripts.bins_linked_after_scripts(plan);
-    staged_bins.retain(|bin| !linked_after_scripts.contains(bin));
+    staged_bins.retain(|bin| !linked_after_scripts.contains(bin) && !ctx.holds_bin(bin));
     stage_bin_links(
         &opts.cwd,
         staged_bins,

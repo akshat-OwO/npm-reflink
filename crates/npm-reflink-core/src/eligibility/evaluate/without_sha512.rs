@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_path::dir_has_existing_tree;
+use crate::fast_path::holds_packages;
 
 pub(super) struct FetchOnMiss {
     pub(super) source: TarballSource,
@@ -68,7 +68,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 && ctx.effective.install_strategy != InstallStrategy::Linked
                 && ctx
                     .cwd
-                    .is_some_and(|cwd| dir_has_existing_tree(&cwd.join("node_modules")))
+                    .is_some_and(|cwd| holds_packages(&cwd.join("node_modules")))
         })
     }
 }

@@ -26,6 +26,18 @@ npm ignores a Hidden Lockfile that is missing, older than a package folder, or f
 
 If `package-lock.json` is up to date, npm reads the same tree from disk, and the Fast-Path updates it too. The first run of the binary leaves the install to npm when its plan already shows one of the cases above. Otherwise the hook starts `loadActual()` and the second run plans the update. When the loaded tree shows one of them, npm continues with that tree and there is no second run. npm also does the update if it keeps a package inside the folder of one it replaces.
 
+A `node_modules` without packages and without a Hidden Lockfile is what [a failed script](#scripts) leaves: links, `.bin` and files that scripts made. npm does the install if scripts will run and the folder holds either of these:
+
+- with a hoisted tree, files or folders without a dot in front, other than links;
+- with `install-strategy=linked`, links or commands that the new tree doesn't have.
+
+If a script fails, npm puts the files back, and leaves the old links as the scripts left them. The Fast-Path can't do either, because it has replaced the folder by then. In all other cases it builds a new tree beside the folder, as for an empty folder, and matches what npm does with the rest:
+
+- A link that is right and has its commands isn't counted. One that lacks a command, or points elsewhere, counts as changed.
+- With a hoisted tree, anything else without a dot in front is removed and counted. With `install-strategy=linked`, files and folders stay, and old links go uncounted.
+- `.bin` links of packages that are gone stay with a hoisted tree.
+- npm makes a command executable only when it makes its link. A `.bin` link that is already there keeps the file's mode from the tarball.
+
 npm handles the update itself in these cases:
 
 - Workspace lifecycle scripts, root `dependencies` scripts, or a root `preinstall` script on npm 12 are enabled, or a new or replaced package has install scripts.
@@ -348,6 +360,17 @@ When npm warns about unreviewed install scripts, it walks its non-linked tree in
 
 Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
 
+The rollback ends with what npm leaves:
+
+- npm removes the folders it made for packages, and a whole `node_modules` that it made for them.
+- Links stay, such as those to workspaces and, with `install-strategy=linked`, into `.store`. So does a `node_modules` that only got links. npm removes a scope folder that it made for a package, with its links.
+- The `.bin` links npm had made by then stay: none during the `preinstall` scripts of dependencies, those of dependencies until workspaces and linked folders have run `prepare`, and all after that. Links that a script made stay too. The rollback removes only a link with the name and target that npm would have given it later.
+- Of the links that were there before the install, such as those an earlier failed script left, npm puts back the ones it moved aside: those it removed or replaced, and the `.bin` links of what they led to. It does so even if a script put something else there. All others stay as the scripts left them, so a link that a script deleted stays deleted. With `install-strategy=linked`, npm moves nothing aside, and a link it replaced keeps its new target. npm does the install if [old files or links](#updating-an-existing-tree) need more than that.
+- When a script turned `.bin` or a scope folder into a link to another folder, the link stays and the folder it leads to isn't touched.
+- Files that scripts added to `node_modules` stay too, unless npm made the folder they are in for a package.
+
+The rollback changes the published tree in place. It deletes the Hidden Lockfile first, then moves each package out in one step, so a killed rollback leaves only whole packages in a tree the next install doesn't trust. Only the rollback does this work: it finds the packages in the Hidden Lockfile.
+
 ### Root scripts
 
 After saving both lockfiles and before root install scripts, npm runs `predependencies`, `dependencies` and `postdependencies` if the tree changed. Failure here keeps the new tree and returns the script error.
@@ -360,7 +383,7 @@ Some versions count even uninstalled packages as changes on repeated installs:
 
 ## Recovery
 
-A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it rolls back the new tree.
+A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it [rolls back](#scripts) the new tree.
 
 A crash can leave staging directories, old packages or locks. A mixed tree has no trusted Hidden Lockfile. The next install that writes the whole tree cleans up before installation, including `npm install <package>`. Dry runs, global installs, workspace-filtered installs and unreadable configurations leave recovery pending.
 

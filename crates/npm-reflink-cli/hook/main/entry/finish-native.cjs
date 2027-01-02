@@ -148,8 +148,8 @@ async function failWithNpm(h, f, error, { alsoFailed = [], log = [] } = {}) {
 }
 
 async function finishNatively(h, f, finishWithNpm) {
-  const { spawn, bin, path, fs, ui, npmDir, spawnSync, parsed } = h;
-  const { scriptPlan, publishedTrees } = f;
+  const { spawn, bin, path, fs, ui, npmDir } = h;
+  const { scriptPlan } = f;
   const buildCache = await f.serveWithoutNpm().catch((err) => {
     debugLog(`build cache: serving before npm loads failed (${err && err.message})`);
     return null;
@@ -213,7 +213,7 @@ async function finishNatively(h, f, finishWithNpm) {
       }
     } catch (isoErr) {
       f.disarmInterrupt();
-      rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+      f.rollBack();
       const message = isoErr && isoErr.message;
       const err = new Error(`npm-reflink could not isolate packages before scripts: ${message}`);
       debugLog(`lifecycle script failed: ${err.message}`);
@@ -255,6 +255,7 @@ async function finishNatively(h, f, finishWithNpm) {
     },
     started: ({ script, package: name }) => {
       const { location, event } = scriptPlan[script];
+      f.linkedBins = binsLinkedBefore(scriptPlan[script]);
       update({ done: steps.done, detail: `${name || location} ${event}` });
     },
     finished: () => {
@@ -342,14 +343,7 @@ async function finishNatively(h, f, finishWithNpm) {
   if (interruptedSignal !== null) {
     if (!planFinished) {
       f.disarmInterrupt();
-      const rolledBack = rollbackPublishedTrees(
-        spawnSync,
-        bin,
-        where,
-        publishedTrees,
-        parsed.command,
-      );
-      f.reportInterrupt(rolledBack);
+      f.reportInterrupt(f.rollBack());
     }
     try {
       process.kill(process.pid, interruptedSignal);
@@ -361,7 +355,7 @@ async function finishNatively(h, f, finishWithNpm) {
   if (!last || last.event === 'failed') {
     if (!planFinished) {
       f.disarmInterrupt();
-      rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+      f.rollBack();
     }
     const error = thrown || (await nativeFailure(h, where, last, reason));
     debugLog(`lifecycle script failed: ${error.message}`);
