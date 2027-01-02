@@ -42,6 +42,7 @@ pub struct ResolvedLockfile {
     pub bundle_integrities: BTreeMap<String, String>,
     pub manifest_integrity: BTreeMap<String, String>,
     pub flagged_install_script: BTreeSet<String>,
+    pub gypfile_false: BTreeSet<String>,
     pub skipped: Option<Arc<BTreeSet<String>>>,
     pub unsupported: Option<Arc<BTreeSet<String>>>,
     pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
@@ -74,6 +75,8 @@ struct ResolvedTreeFacts<'a> {
     manifest_integrity: BTreeMap<String, String>,
     #[serde(default)]
     flagged_install_script: BTreeSet<String>,
+    #[serde(default)]
+    gypfile_false: BTreeSet<String>,
     #[serde(default)]
     skipped: Option<BTreeSet<String>>,
     #[serde(default)]
@@ -113,6 +116,7 @@ impl ResolvedLockfile {
             bundle_integrities: facts.bundle_integrities,
             manifest_integrity: facts.manifest_integrity,
             flagged_install_script: facts.flagged_install_script,
+            gypfile_false: facts.gypfile_false,
             skipped: facts.skipped.map(Arc::new),
             unsupported: facts.unsupported.map(Arc::new),
             dep_order: Arc::new(facts.dep_order),

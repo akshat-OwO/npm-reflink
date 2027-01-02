@@ -358,6 +358,24 @@ fn a_package_with_binding_gyp_rebuilds_unless_it_says_otherwise() {
     );
     assert_eq!(command(json!({ "scripts": { "preinstall": "x" } })), None);
     assert_eq!(command(json!({ "gypfile": false })), None);
+    let (dir, package) = manifest(json!({ "gypfile": false }));
+    fs::write(dir.path().join("binding.gyp"), "{}").unwrap();
+    let locked = ScriptManifest::default();
+    assert_eq!(
+        package
+            .clone()
+            .with_manifest(&locked)
+            .command("install", dir.path())
+            .as_deref(),
+        Some("node-gyp rebuild")
+    );
+    let unlocked = ScriptManifest::default().with_gypfile_false(true);
+    assert_eq!(
+        package
+            .with_manifest(&unlocked)
+            .command("install", dir.path()),
+        None
+    );
     let (dir, package) = manifest(json!({}));
     assert_eq!(package.command("install", dir.path()), None);
 }

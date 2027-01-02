@@ -36,7 +36,7 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
             ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
-            plan::resolve_plan_scripts, read_pkg_install_scripts,
+            plan::resolve_plan_scripts, read_pkg_install_scripts_for_package,
         },
         store_access::collect_unique_integrities,
     },
@@ -207,9 +207,9 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
 ) -> Result<bool, FastPathError> {
     let mut fewest_scripts = keyed.candidates.clone();
     fewest_scripts.sort_by_cached_key(|(_, record)| {
-        store
-            .lookup(&record.integrity)
-            .is_some_and(|entry| !read_pkg_install_scripts(entry.path(), false).is_empty())
+        store.lookup(&record.integrity).is_some_and(|entry| {
+            !read_pkg_install_scripts_for_package(entry.path(), false, false).is_empty()
+        })
     });
     let mut plan = ctx.plan.clone();
     let records = keyed.found.iter().cloned().chain(fewest_scripts);

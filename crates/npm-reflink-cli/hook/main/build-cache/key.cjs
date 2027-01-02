@@ -323,7 +323,9 @@ function subtreeDigest(crypto, root, graph) {
       }
       edges.push([name, number]);
     }
-    listed.push([content, Boolean(graph.runs(node)), edges]);
+    const runs = Boolean(graph.runs(node));
+    const gyp = runs ? graph.gypDecision(node) : null;
+    listed.push(gyp === null ? [content, runs, edges] : [content, runs, edges, gyp]);
   }
   const digest = crypto.createHash('sha256').update(JSON.stringify(listed)).digest('hex');
   return { digest, nodes: order, direct };

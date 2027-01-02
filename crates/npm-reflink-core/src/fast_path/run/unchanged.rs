@@ -160,6 +160,7 @@ pub(super) fn answer_if_unchanged(
     let result = build_noop_or_fallback(
         &opts,
         &ctx.plan,
+        &ctx.lockfile_raw,
         &ctx.manifests,
         &ctx.policy,
         ctx.npm_major,

@@ -496,6 +496,7 @@ fn omitted_linked_folders_plan_scripts_only_before_diff_omits() {
         let noop = build_noop_or_fallback(
             &noop_opts(cwd, major, flags),
             &plan,
+            "",
             &manifests,
             &policy,
             major,
@@ -768,6 +769,7 @@ fn linked_self_dependent_workspace_queues_scripts_and_gyp_once() {
         let noop = build_noop_or_fallback(
             &noop_opts(cwd, 11, flags),
             &plan,
+            "",
             &manifests,
             &policy,
             11,

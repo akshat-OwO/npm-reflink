@@ -36,6 +36,7 @@ pub(super) struct Package {
     pub(super) dependencies: Rc<Dependencies>,
     pub(super) entry: Map<String, Value>,
     pub(super) config: Option<Value>,
+    pub(super) gypfile_false: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ impl Package {
         }
         Ok(Self {
             config: manifest.get("config").cloned(),
+            gypfile_false: manifest.get("gypfile") == Some(&Value::Bool(false)),
             ..Self::with_entry(name, entry, names, peers)?
         })
     }
@@ -148,6 +150,7 @@ impl Package {
             dependencies: Rc::new(Dependencies::declared(&entry, names, peers, false)?),
             entry,
             config: None,
+            gypfile_false: false,
         })
     }
 

@@ -202,10 +202,11 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
     if opts.post_resolve() && ctx.plan.noop_lockfile_save.is_some() {
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
     }
-    if let Some(resolved) = opts.resolved_lockfile.as_deref()
-        && let Some(linked) = ctx.plan.linked.as_deref_mut()
-    {
-        fill_store_integrity(linked, &resolved.manifest_integrity);
+    if let Some(resolved) = opts.resolved_lockfile.as_deref() {
+        ctx.plan.gypfile_false = resolved.gypfile_false.clone();
+        if let Some(linked) = ctx.plan.linked.as_deref_mut() {
+            fill_store_integrity(linked, &resolved.manifest_integrity);
+        }
     }
 
     if let Err(reason) = check_script_policy_preflight(
@@ -333,6 +334,7 @@ pub(super) fn noop_or_in_place(
             && let Some(mut res) = build_noop_or_fallback(
                 opts,
                 &ctx.plan,
+                &ctx.lockfile_raw,
                 &ctx.manifests,
                 &ctx.policy,
                 ctx.npm_major,

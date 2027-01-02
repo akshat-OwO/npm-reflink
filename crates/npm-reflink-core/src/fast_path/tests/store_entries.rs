@@ -150,6 +150,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
         built_with_gyp: Default::default(),
+        gypfile_false: Default::default(),
     };
 
     let mut entry_by_path = BTreeMap::new();
@@ -348,6 +349,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
         built_with_gyp: Default::default(),
+        gypfile_false: Default::default(),
     };
 
     let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();
