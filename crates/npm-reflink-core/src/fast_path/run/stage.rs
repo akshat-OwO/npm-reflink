@@ -30,7 +30,7 @@ use crate::{
         publish::{
             begin_publication,
             rollback::{ROLLBACK_IDENTITY_SUPPORTED, script_plan_needs_rollback},
-            transaction::{PublishTransaction, StagedRoot, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard, is_real_dir},
             write_hidden_lockfile,
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
@@ -232,6 +232,17 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
         ctx.opts.fallback_on_root_scripts,
     )?;
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
+}
+
+pub(super) fn npm_leaves_no_root_tree(ctx: &RunCtx<'_>) -> bool {
+    let plan = &ctx.plan;
+    plan.nodes.is_empty()
+        && plan.skipped_parent_dirs.is_empty()
+        && plan
+            .linked
+            .as_ref()
+            .is_none_or(|linked| linked.workspaces.is_empty())
+        && !is_real_dir(&ctx.root_nm_abs())
 }
 
 pub(super) fn publish_empty_plan(

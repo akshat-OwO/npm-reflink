@@ -453,14 +453,7 @@ fn install_from_store(
         );
     }
 
-    if ctx.plan.nodes.is_empty()
-        && ctx.plan.skipped_parent_dirs.is_empty()
-        && ctx
-            .plan
-            .linked
-            .as_ref()
-            .is_none_or(|linked| linked.workspaces.is_empty())
-    {
+    if stage::npm_leaves_no_root_tree(ctx) {
         return stage::publish_empty_plan(ctx, store, required_nm_roots, resolved_scripts);
     }
 

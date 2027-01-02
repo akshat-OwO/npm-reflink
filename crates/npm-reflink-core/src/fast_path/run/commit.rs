@@ -291,17 +291,19 @@ pub(super) fn finish(
 ) -> FastPathResult {
     let opts = ctx.opts;
     let plan = &ctx.plan;
-    progress::done(progress::StepKind::Link, || {
-        let linked = plan
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-            .count();
-        format!(
-            "Linked {} into node_modules",
-            progress::plural(linked, "package")
-        )
-    });
+    if !plan.nodes.is_empty() {
+        progress::done(progress::StepKind::Link, || {
+            let linked = plan
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+                .count();
+            format!(
+                "Linked {} into node_modules",
+                progress::plural(linked, "package")
+            )
+        });
+    }
 
     let t_touch = Instant::now();
     touch_store_entries(store, entries);

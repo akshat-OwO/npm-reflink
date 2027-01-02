@@ -98,14 +98,20 @@ pub(super) enum ExpectedEntry {
     Symlink(String),
 }
 
-pub(super) fn is_empty_tree_up_to_date(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
+pub(super) fn is_empty_tree_up_to_date(
+    cwd: &Path,
+    manifests: &ProjectManifests<'_>,
+    entries: &mut HiddenEntries,
+) -> bool {
     let root_nm = cwd.join("node_modules");
-    if let Ok(meta) = fs::symlink_metadata(&root_nm)
-        && (!meta.file_type().is_dir()
+    if let Ok(meta) = fs::symlink_metadata(&root_nm) {
+        if !meta.file_type().is_dir()
             || has_any_non_dot_entry(&root_nm).unwrap_or(true)
-            || fs::symlink_metadata(root_nm.join(".store")).is_ok())
-    {
-        return false;
+            || fs::symlink_metadata(root_nm.join(".store")).is_ok()
+        {
+            return false;
+        }
+        *entries = HiddenEntries::Stale;
     }
     for ws_rel in manifests.workspaces.keys() {
         let ws_nm = cwd.join(ws_rel).join("node_modules");
