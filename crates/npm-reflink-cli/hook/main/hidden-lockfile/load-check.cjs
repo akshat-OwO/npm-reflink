@@ -364,6 +364,18 @@ function readHiddenLockfile(fs, path, rootPath) {
     .catch((err) => (err && err.code === 'ENOENT' ? '' : null));
 }
 
+async function overrideErrorOfInstalledRoot(arb, resolveError, context) {
+  if (resolveError && resolveError.code === 'EWORKSPACESCONFIG') {
+    return null;
+  }
+  try {
+    await loadRootOnlyActualTree(arb, { ...context, cache: {} });
+  } catch (err) {
+    return err && err.code === 'EOVERRIDE' ? err : null;
+  }
+  return null;
+}
+
 async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
   if (!cache.loaded) {
     cache.loaded = true;
@@ -421,24 +433,19 @@ async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
     realpath: real,
     loadOverrides: true,
   };
-  const [pkg, hiddenLockfile] = await Promise.all([
-    cache.readPkg(real).then(
-      (content) => ({ content }),
-      (error) => ({ failed: true, error }),
-    ),
-    readHiddenLockfile(fs, path, arb.path),
-  ]);
-  if (pkg.failed) {
-    params.error = pkg.error;
-  } else {
-    if (pkg.content && pkg.content.workspaces) {
-      debugLog('linked loadActual skip fell back: project has workspaces');
-      return null;
-    }
-    params.pkg = pkg.content;
+  const readingHiddenLockfile = readHiddenLockfile(fs, path, arb.path);
+  try {
+    params.pkg = await cache.readPkg(real);
+  } catch (err) {
+    params.error = err;
   }
   const root = new cache.Node(params);
   root.assertRootOverrides();
+  if (params.pkg && params.pkg.workspaces) {
+    debugLog('linked loadActual skip fell back: project has workspaces');
+    return null;
+  }
+  const hiddenLockfile = await readingHiddenLockfile;
   if (hiddenLockfile === null || !hiddenLockfileLoadsCleanly(hiddenLockfile, arb.path, path)) {
     debugLog('linked loadActual skip fell back: Hidden Lockfile needs npm loader');
     return null;

@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    bin_links::{PlannedBinLink, relative_posix_path},
+    bin_links::{PlannedBinLink, mark_manifest_bins_executable, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind},
     fast_path::{
         deprecations::plan_deprecations,
@@ -33,6 +33,7 @@ use crate::{
     lockfile::ProjectManifests,
     progress,
     store::{Integrity, Store, StoreEntry},
+    umask::Umask,
 };
 
 #[expect(
@@ -44,6 +45,7 @@ pub(crate) fn publish_in_place(
     materializer: &dyn PackageMaterializer,
     in_place: InPlace,
     plan: &Plan,
+    manifest_bins: &BTreeMap<String, BTreeSet<String>>,
     entries: BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     lockfile_raw: &str,
@@ -154,6 +156,13 @@ pub(crate) fn publish_in_place(
         &BTreeSet::new(),
         materializer,
         None,
+    )?;
+    mark_manifest_bins_executable(
+        cwd,
+        plan,
+        &staged_nm_roots,
+        manifest_bins,
+        umask.union(Umask::new(plan.npm_umask)),
     )?;
     timings.materialize = t_mat.elapsed();
 

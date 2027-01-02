@@ -57,7 +57,11 @@ fn with_root<'v>(
         .collect()
 }
 
-pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan) {
+#[must_use]
+pub(crate) fn mark_bundles_as_planned(
+    installed: &mut Packages<'_>,
+    plan: &Plan,
+) -> BTreeSet<String> {
     let planned = plan.nodes.iter().filter(|node| node.in_bundle);
     let (mut matching, mut unmarked) = (0, Vec::new());
     for node in planned {
@@ -81,7 +85,7 @@ pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan)
         differing.extend(only_installed.map(|node| node.path.as_str()));
     }
     if differing.is_empty() {
-        return;
+        return BTreeSet::new();
     }
     let current = with_project_bundles(installed, &plan.unpack_skips.project_bundles);
     let graph = build_lockfile_graph(&current, &BTreeSet::new(), plan.legacy_peer_deps);
@@ -90,11 +94,35 @@ pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan)
         .filter(|(loc, marked)| installed[*loc].in_bundle == *marked)
         .map(|(loc, _)| loc.to_owned())
         .collect();
+    let reinstalled = explained
+        .iter()
+        .filter(|loc| installed[loc.as_str()].in_bundle && moves_with_bundler(installed, loc))
+        .cloned()
+        .collect();
     for loc in explained {
         if let Some(entry) = installed.get_mut(loc.as_str()) {
             entry.in_bundle = !entry.in_bundle;
         }
     }
+    reinstalled
+}
+
+fn moves_with_bundler(installed: &Packages<'_>, loc: &str) -> bool {
+    let mut child = loc;
+    while is_inside_node_modules(child) {
+        let folder = parent_resolve_dir(child);
+        let is_bundled = installed.get(child).is_some_and(|entry| entry.in_bundle);
+        if is_bundled
+            && is_inside_node_modules(folder)
+            && installed
+                .get(folder)
+                .is_some_and(LockfilePackage::has_bundle_dependencies)
+        {
+            return true;
+        }
+        child = folder;
+    }
+    false
 }
 
 pub(in crate::eligibility::evaluate) fn project_bundles(

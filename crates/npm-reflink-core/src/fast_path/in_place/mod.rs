@@ -47,6 +47,13 @@ impl InPlaceDelta {
         matches!(self, Self::Hoisted(delta) if delta.installed_bundles_differ || plan.keeps_bundles(staged))
     }
 
+    pub(crate) fn left_bundles(&self) -> BTreeSet<String> {
+        match self {
+            Self::Hoisted(delta) => delta.left_bundles.clone(),
+            Self::Linked(_) => BTreeSet::new(),
+        }
+    }
+
     pub(crate) fn staged(&self) -> BTreeSet<&str> {
         match self {
             Self::Hoisted(delta) => delta.staged(),

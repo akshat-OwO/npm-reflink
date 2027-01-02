@@ -636,7 +636,7 @@ export const RULES = [
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const location = /^\["packages"\]\["(node_modules\/\.store\/[^"]+)"\]$/.exec(at)?.[1];
           if (!location || !text.endsWith(' -> (absent)') || isThere(plain, location) || isThere(reflink, location)) return false;
-          return hadBundle(location.split('/').slice(0, 3).join('/'));
+          return hadBundle(/^node_modules\/\.store\/(?:@[^/]+\/)?[^/]+/.exec(location)[0]);
         }),
       );
     },
@@ -779,30 +779,6 @@ export const RULES = [
     },
   },
   {
-    // With `overrides`, `npm ci` can reject a lockfile that npm wrote itself: it misses a package that a
-    // rule names, or one that some version of such a package needs. npm-reflink installs the lockfile.
-    known: 'npm ci rejects its own lockfile',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, run, path: { status }, history, testCase }) {
-      if (run[0] !== 'ci' || status !== 'done' || plain.exit !== 1 || reflink.exit !== 0) return [];
-      if (!plain.stderr.includes('npm error code EUSAGE') || unsavedEdits(history).length > 0) return [];
-      const complaints = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): (.*)$/gm)].map(([, text]) => {
-        const [, name, version] = /^(@?[^@\s]+)@(\S*) from lock file$/.exec(text) ?? [];
-        return { name, version };
-      });
-      const overrides = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
-      const { packages } = testCase;
-      const locked = Object.entries(lockedPackages(reflink)).map(([at, { name = packageName(at), version }]) => ({ name, version }));
-      const explained = new Set(Object.keys(packages).filter((name) => overrides.includes(JSON.stringify(name))));
-      for (const name of explained) {
-        const isIt = (one) => one.name === name && one.version;
-        const versions = complaints.some(isIt) ? complaints.filter(isIt) : locked.filter(isIt);
-        for (const { version } of versions) for (const needed of Object.keys(packages[name]?.[version]?.dependencies ?? {})) explained.add(needed);
-      }
-      return complaints.length > 0 && complaints.every(({ name }) => explained.has(name)) ? [...found.keys()] : [];
-    },
-  },
-  {
     // Until 11.6.1, npm takes its own new lockfile for damaged when it can't tell where a package from
     // a bundle comes from. npm-reflink installs the same tree without the warning.
     known: 'damaged lockfile warning',
@@ -843,7 +819,9 @@ export const RULES = [
   },
   {
     // With `linked`, npm 12 and later can delete the top-level link of a package that a removed
-    // bundler also bundled, and keep an absent bundled entry in the Hidden Lockfile.
+    // bundler also bundled, and keep an absent bundled entry in the Hidden Lockfile. When
+    // package-lock.json still lists the bundler in `.store`, npm takes it for a workspace: it claims
+    // the places of what it bundles for packages that it then never unpacks, with their dependencies.
     known: 'removed bundler drops a required link with linked',
     docs: ACCEPTED,
     explains({ found, plain, reflink, npmMajor, path: { status, reason }, run, history, workDir, testCase }) {
@@ -873,12 +851,32 @@ export const RULES = [
           .filter((names) => [...restoredNames].some((name) => names.has(name)))
           .flatMap((names) => [...names]),
       );
+      const inStore = Object.keys(packages).filter((at) => at.startsWith('node_modules/.store/') && Array.isArray(packages[at].bundleDependencies));
+      const claimed = withDependencies(
+        packages,
+        inStore.flatMap((at) => packages[at].bundleDependencies.map((name) => resolveFrom(packages, at, name)).filter(Boolean)),
+      );
       const hiddenDiffs = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
         const location = /^\["packages"\]\["(node_modules\/(?:@[^/]+\/)?[^/]+)"\]$/.exec(at)?.[1];
         return Boolean(location && hidden[location]?.inBundle && text.endsWith(' -> (absent)')) &&
-          associatedBundled.has(packageName(location)) &&
+          (claimed.has(location) || associatedBundled.has(packageName(location))) &&
           !isInstalled(plain, location) && !isInstalled(reflink, location);
       });
+      const commands = linkDiffs
+        .filter(([, { path: at }]) => claimed.has(at))
+        .flatMap(([, { path: at, text }]) => Object.entries(packages[at].bin ?? {}).map(([name, script]) => ({
+          link: `+ l node_modules/.bin/${name} -> ../${at.slice('node_modules/'.length)}/${script}`,
+          file: `node_modules/${text.slice(text.lastIndexOf('.store/'))}/${script}`,
+        })));
+      const binDiffs = entriesOf(found, 'bin-links').filter(
+        ([, { text }]) => commands.some(({ link }) => text === link) || (commands.length > 0 && text.startsWith('+ d node_modules/.bin ')),
+      );
+      const leftDiffs = entriesOf(found, 'node_modules').filter(([, { path: at, text }]) => {
+        if (commands.some(({ file }) => text === `~ ${file}: mode 0644 -> 0755`)) return true;
+        const isEmptyScope = /^- d node_modules\/@[^/]+ /.test(text) && !plain.tree.includes(` ${at}/`);
+        return isEmptyScope && [...claimed].some((location) => location.startsWith(`${at}/`));
+      });
+      const neverUnpacked = Object.keys(hidden).filter((at) => claimed.has(at) && hidden[at].inBundle && !isInstalled(plain, at)).length;
       const fundedRestored = linkDiffs.filter(([, { path: at }]) => Boolean(packages[at]?.funding)).length;
       const FUNDING = /\n\n(\d+) packages? (?:is|are) looking for funding\n  run `npm fund` for details/;
       const [npmRaw, ourRaw] = [plain, reflink].map((side) => outputOf(side, workDir));
@@ -891,8 +889,8 @@ export const RULES = [
       ].map(summaryCounts);
       const explained =
         sameCounts(before, after, 'added', 'removed', 'changed') &&
-        growsBy(before.audited, after.audited, linkDiffs.length);
-      return keysOf([...linkDiffs, ...hiddenDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);
+        growsBy(before.audited, after.audited, linkDiffs.length + neverUnpacked);
+      return keysOf([...linkDiffs, ...hiddenDiffs, ...binDiffs, ...leftDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {

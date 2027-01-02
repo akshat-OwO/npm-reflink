@@ -459,6 +459,12 @@ test('skips what npm writes about linked packages in the Hidden Lockfile, and no
   const removedRule = ['removed package in the Hidden Lockfile with linked'];
   const keeps = (tree, version = '1.0.0') => [lists({ [at]: { version } }, tree), lists({}, tree)];
   assert.deepEqual(known(...keeps(''), resolved), [removedRule, 0, true]);
+  const scoped = 'node_modules/.store/@s/a@1.0.0-x';
+  const ofScope = { [scoped]: {}, [`${scoped}/node_modules/@s/a`]: { version: '1.0.0' } };
+  const ofBundler = (bundler) => ({ ...resolved, testCase: { ...testCase, packages: { [bundler]: testCase.packages.a } } });
+  assert.deepEqual(known(lists(ofScope), lists({}), ofBundler('@s/a')), [removedRule, 0, true]);
+  const another = { [`${scoped.replace('@s/a@', '@s/c@')}`]: {} };
+  assert.deepEqual(known(lists({ ...ofScope, ...another }), lists(ofScope), ofBundler('@s/a'))[0], [], 'another package of the scope');
   assert.deepEqual(known(...keeps(`d ${at} 0755\n`), resolved)[0], [], 'the package is still there');
   for (const other of [{ history: [installed] }, { testCase: {} }, { npmMajor: 10 }, { version: '2.0.0' }]) assert.deepEqual(known(...keeps('', other.version), { ...resolved, ...other })[0], []);
 });
@@ -696,30 +702,6 @@ test('a skipped package does not excuse a wrong bundle count', () => {
   assert.deepEqual(known(says('added 1 package, and a'), says('up to date, a'), linked), [['added count with linked'], 0, false]);
   assert.deepEqual(known(says('up to date, a'), says('added 1 package, and a'), linked)[0], [], 'npm-reflink counts more');
   assert.deepEqual(known(says('added 1 package, and changed 1 package, and a'), says('up to date, a'), linked)[0], [], 'npm changed one too');
-});
-
-test('skips npm ci only when it rejects what npm wrote for an override', () => {
-  const rejects = (...missing) => ({
-    exit: 1,
-    stdout: '',
-    stderr: ['npm error code EUSAGE', ...missing.map((id) => `npm error Missing: ${id} from lock file`), ''].join('\n'),
-  });
-  const installed = { tree: 'd node_modules/a 0755\n' };
-  const packages = { x: { '1.0.0': { dependencies: { '@s/y': '1.0.0' } }, '2.0.0': {} }, '@s/y': { '1.0.0': { dependencies: { z: '1.0.0' } } } };
-  const testCase = { packages, files: { 'package.json': { overrides: { a: { x: '1.0.0' } } } } };
-  const explained = [['npm ci rejects its own lockfile'], 0, true];
-  assert.deepEqual(known(rejects('x@'), installed, { testCase }), explained);
-  assert.deepEqual(known(rejects('z@1.0.0', '@s/y@1.0.0', 'x@1.0.0'), installed, { testCase }), explained, 'what the package needs');
-  assert.deepEqual(known(rejects('x@2.0.0', '@s/y@1.0.0'), installed, { testCase })[0], [], 'another version needs it');
-  const locks = (version) => ({ ...installed, packages: { 'node_modules/x': { version } } });
-  assert.deepEqual(known(rejects('@s/y@1.0.0'), locks('1.0.0'), { testCase }), explained, 'what the locked version needs');
-  assert.deepEqual(known(rejects('@s/y@1.0.0'), locks('2.0.0'), { testCase })[0], [], 'only a version nobody uses needs it');
-  assert.deepEqual(known(rejects('x@1.0.0'), installed)[0], [], 'no override');
-  const drop = { edits: [{ file: 'package.json', key: ['overrides'], value: null }], run: ['install'], exit: 0 };
-  const ci = { edits: [], run: ['ci'], exit: 1 };
-  assert.deepEqual(known(rejects('x@'), installed, { testCase, history: [drop, ci] })[0], [], 'the override is gone');
-  const changed = { ...ci, edits: [{ ...drop.edits[0], value: { x: '2.0.0' } }] };
-  assert.deepEqual(known(rejects('x@'), installed, { testCase, history: [changed] })[0], [], 'npm did not write it');
 });
 
 test('skips the damaged lockfile warning only for a tree with a bundle that npm resolved', () => {

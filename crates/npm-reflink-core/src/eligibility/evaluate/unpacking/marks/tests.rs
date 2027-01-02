@@ -55,8 +55,9 @@ fn marks_that_follow_the_projects_own_bundles_still_count_as_changes() {
         let mut after = before.clone();
         let mut locked = locked;
         locked[""] = json!({ "bundleDependencies": root_bundles });
-        mark_bundles_as_planned(&mut after, &plan_of(&packages_of(&locked)));
+        let reinstalled = mark_bundles_as_planned(&mut after, &plan_of(&packages_of(&locked)));
         assert_eq!(after, before, "{case}");
+        assert!(reinstalled.is_empty(), "{case}");
     }
 }
 
@@ -85,8 +86,9 @@ fn a_mark_that_a_left_out_package_changes_matches_the_plan() {
     let leaf = "node_modules/host/node_modules/leaf";
     installed.get_mut(leaf).unwrap().in_bundle = false;
 
-    mark_bundles_as_planned(&mut installed, &plan_of(&packages_of(&listed)));
+    let reinstalled = mark_bundles_as_planned(&mut installed, &plan_of(&packages_of(&listed)));
     assert!(installed[leaf].in_bundle);
+    assert!(reinstalled.is_empty());
 }
 
 #[test]

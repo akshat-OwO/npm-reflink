@@ -14,6 +14,7 @@ pub(super) struct Links {
     pub(super) links_by_path: BTreeMap<String, PlannedNode>,
     pub(super) store_links: BTreeSet<String>,
     pub(super) store_package_link_paths: BTreeMap<String, Vec<String>>,
+    pub(super) left_out_folders: BTreeSet<String>,
 }
 
 impl IsolatedGraph<'_> {
@@ -171,6 +172,7 @@ impl IsolatedGraph<'_> {
         store_keys: &BTreeMap<usize, String>,
         store: &StorePackages,
         links_by_path: BTreeMap<String, PlannedNode>,
+        folders: &[usize],
     ) -> Links {
         let store_links: BTreeSet<String> = BTreeSet::new();
         let store_package_link_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -190,6 +192,7 @@ impl IsolatedGraph<'_> {
         for &ws_id in &self.workspace_ids {
             builder.process_edges(ws_id, false);
         }
+        let left_out_folders = builder.process_folders(folders);
 
         let links_by_path = builder.links_by_path;
         let store_links = builder.store_links;
@@ -204,24 +207,25 @@ impl IsolatedGraph<'_> {
             links_by_path,
             store_links,
             store_package_link_paths,
+            left_out_folders,
         }
     }
 }
 
-struct EdgeBuilder<'a> {
-    nodes: &'a [GraphNode],
-    store_keys: &'a BTreeMap<usize, String>,
-    store_loc_by_key: &'a BTreeMap<String, String>,
+pub(super) struct EdgeBuilder<'a> {
+    pub(super) nodes: &'a [GraphNode],
+    pub(super) store_keys: &'a BTreeMap<usize, String>,
+    pub(super) store_loc_by_key: &'a BTreeMap<String, String>,
     store_node_by_key: &'a BTreeMap<String, PlannedNode>,
     manifests: &'a ProjectManifests<'a>,
     processed_edges: BTreeSet<(bool, String)>,
-    links_by_path: BTreeMap<String, PlannedNode>,
+    pub(super) links_by_path: BTreeMap<String, PlannedNode>,
     store_links: BTreeSet<String>,
     store_package_link_paths: BTreeMap<String, Vec<String>>,
 }
 
 impl EdgeBuilder<'_> {
-    fn process_edges(&mut self, node_id: usize, external_edge: bool) {
+    pub(super) fn process_edges(&mut self, node_id: usize, external_edge: bool) {
         let edge_dedup_key = if external_edge {
             let key = self
                 .store_keys
@@ -229,8 +233,10 @@ impl EdgeBuilder<'_> {
                 .cloned()
                 .unwrap_or_else(|| compute_store_key(node_id, self.nodes));
             (true, key)
-        } else {
+        } else if self.nodes[node_id].is_project_root || self.nodes[node_id].is_workspace {
             (false, self.nodes[node_id].logical_loc.clone())
+        } else {
+            (false, compute_store_key(node_id, self.nodes))
         };
         if !self.processed_edges.insert(edge_dedup_key.clone()) {
             return;

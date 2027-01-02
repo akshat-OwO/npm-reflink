@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::{is_project_root, rfind_nm_sep},
+    eligibility::{is_inside_node_modules, is_project_root, rfind_nm_sep},
     fast_path::{
         in_place::CreatedDirs,
         materializer::PackageMaterializer,
@@ -85,30 +85,35 @@ impl InstalledPackage {
 pub(crate) struct MadeForPackages {
     folders: BTreeMap<String, BTreeSet<String>>,
     installed: BTreeMap<String, InstalledPackage>,
+    linked_folders: Vec<String>,
 }
 
 impl MadeForPackages {
     pub(crate) fn read(
         cwd: &Path,
         hidden_lockfile: &str,
-        skipped_parent_dirs: &[String],
-        link_bins: &BTreeMap<String, BTreeMap<String, String>>,
+        tree: &PublishedTree,
     ) -> Result<Self, serde_json::Error> {
         let installed: InstalledPackages<'_> = serde_json::from_str(hidden_lockfile)?;
         let mut skipped_if_missing = BTreeSet::new();
         let installed: BTreeMap<String, InstalledPackage> = installed
             .packages
             .into_iter()
+            .filter(|(location, _)| !tree.linked_folders.contains(location))
             .map(|(location, entry)| {
+                let is_listed_without_its_link = tree.is_linked_install
+                    && is_inside_node_modules(&location)
+                    && !is_in_store(&location);
+                let link = entry.link || is_listed_without_its_link;
                 let name = location.rsplit_once("node_modules/").map(|(_, name)| name);
                 let linked = entry.bin.filter(|_| !entry.is_skipped);
                 let bins = linked.map(|bin| normalize_bin_field(&bin, name));
                 let package = InstalledPackage {
-                    link: entry.link,
+                    link,
                     resolved: entry.resolved,
-                    bins: link_bins.get(&location).cloned().or(bins),
+                    bins: tree.link_bins.get(&location).cloned().or(bins),
                 };
-                if entry.link || entry.optional {
+                if link || entry.optional {
                     skipped_if_missing.insert(location.clone());
                 }
                 (location, package)
@@ -130,7 +135,10 @@ impl MadeForPackages {
             .iter()
             .filter(|(location, is_link)| !**is_link && !parents.contains(*location))
             .map(|(location, _)| (*location).to_owned());
-        let skipped = skipped_parent_dirs.iter().map(|dir| format!("{dir}/-"));
+        let skipped = tree
+            .skipped_parent_dirs
+            .iter()
+            .map(|dir| format!("{dir}/-"));
         let mut folders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for location in packages.chain(skipped) {
             let Some((folder, inside)) = split_at_first_tree(&location) else {
@@ -143,7 +151,11 @@ impl MadeForPackages {
                     .insert(name.to_owned());
             }
         }
-        Ok(Self { folders, installed })
+        Ok(Self {
+            folders,
+            installed,
+            linked_folders: tree.linked_folders.clone(),
+        })
     }
 
     fn packages_in(&self, path: &str) -> impl Iterator<Item = (&str, &InstalledPackage)> {
@@ -191,6 +203,10 @@ impl MadeForPackages {
     }
 }
 
+fn is_in_store(location: &str) -> bool {
+    location.split('/').any(|part| part == ".store")
+}
+
 pub(super) fn folder_of_tree(path: &str) -> Option<&str> {
     if path == "node_modules" {
         return Some("");
@@ -233,6 +249,7 @@ impl TreeRollback<'_> {
         let dir = self.cwd.join(&self.tree.path);
         let umask = materializer.umask();
         let replaced_bins = self.remove_bins(&dir, umask)?;
+        self.remove_bins_of_linked_folders(umask)?;
         self.withdraw_packages(&dir, materializer)?;
         self.restore_links(&dir, umask)?;
         for (name, target) in replaced_bins {
@@ -279,6 +296,30 @@ impl TreeRollback<'_> {
             .collect())
     }
 
+    fn remove_bins_of_linked_folders(&self, umask: Umask) -> Result<(), FastPathError> {
+        let is_in_tree = |folder: &&String| Path::new(folder).starts_with(&self.tree.path);
+        for folder in self.made.linked_folders.iter().filter(is_in_tree) {
+            let tree = PublishedTree {
+                path: format!("{folder}/node_modules"),
+                old: OldEntries::default(),
+                ..self.tree.clone()
+            };
+            let dir = self.cwd.join(&tree.path);
+            let is_ours = dir
+                .ancestors()
+                .take_while(|parent| *parent != self.cwd)
+                .all(is_real_dir);
+            if is_ours {
+                TreeRollback {
+                    tree: &tree,
+                    ..*self
+                }
+                .remove_bins(&dir, umask)?;
+            }
+        }
+        Ok(())
+    }
+
     fn is_removed(&self, bin: &fs::DirEntry, linked_later: &BTreeMap<&str, String>) -> bool {
         let (path, old) = (bin.path(), &self.tree.old);
         let name = bin.file_name();
@@ -321,10 +362,7 @@ impl TreeRollback<'_> {
         if !package.link || !self.is_linked_install {
             return package.link;
         }
-        let in_store = package
-            .resolved
-            .as_deref()
-            .is_some_and(|target| target.split('/').any(|part| part == ".store"));
+        let in_store = package.resolved.as_deref().is_some_and(is_in_store);
         !in_store && self.tree.path == "node_modules" && !self.is_declared_by_the_project(name)
     }
 

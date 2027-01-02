@@ -8,7 +8,7 @@ use crate::{
     },
     extraneous::is_at_or_below,
     hidden_lockfile::en_locale_cmp,
-    ideal_tree::{FlagGraph, LazyFlagGraph},
+    ideal_tree::{FlagGraph, LazyFlagGraph, NamesAsWritten},
 };
 
 type InstalledAndSkipped<'g> = (
@@ -27,6 +27,7 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     bundle_order: Option<&'g [String]>,
     package_order: &'g [Cow<'a, str>],
     key_orders: Option<&'g BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+    shipped: Option<ShippedManifests<'g>>,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -47,6 +48,7 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             bundle_order: None,
             package_order: &[],
             key_orders: None,
+            shipped: None,
         }
     }
 
@@ -55,11 +57,14 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         known: crate::eligibility::evaluate::KnownPackages<'g>,
         package_order: &'g [Cow<'a, str>],
         key_orders: Option<&'g BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+        lookup: &'g dyn IntegrityLookup,
     ) -> Self {
         self.unpacked = known.unpacked;
         self.bundle_order = known.bundle_order;
         self.package_order = package_order;
         self.key_orders = key_orders;
+        let order_matters = self.recalculation.walk() == FlagWalk::DepthMarkingPeers;
+        self.shipped = order_matters.then_some(ShippedManifests { lookup });
         self
     }
 
@@ -96,6 +101,13 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             .enumerate()
             .map(|(i, loc)| (loc.as_ref(), i))
             .collect();
+        let orders = self
+            .shipped
+            .as_ref()
+            .map_or_else(ShippedOrders::default, |shipped| {
+                shipped.read_orders(graph, nodes, skipped_bundlers, &[&bundles, &installed])
+            });
+        fields.waits_for_bundles = orders.has_unread;
         let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
             let mut flags = calculated.clone();
             let mut ordered: Vec<(&str, &[&str])> = bundles
@@ -104,6 +116,7 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 .collect();
             ordered
                 .sort_by(|&(a, _), &(b, _)| compare_bundle_order(a, b, &diff_ranks, &lock_ranks));
+            let mut written = NamesAsWritten::new();
             let mut peers = Vec::new();
             let load_peer_last = walk == FlagWalk::Depth
                 && ordered.len() > 1
@@ -152,11 +165,11 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 if let Some(hidden) = hidden_edges.get(bundler) {
                     persistent
                         .get_or_insert_with(|| graph.clone())
-                        .remove_edges(bundler_idx, hidden);
+                        .hide_copies_outside(bundler_idx, hidden);
                     if let Some((cached, Some(custom))) = &mut cached_depth
                         && *cached == depth
                     {
-                        custom.remove_edges(bundler_idx, hidden);
+                        custom.hide_copies_outside(bundler_idx, hidden);
                     }
                 }
                 let base = persistent.as_ref().unwrap_or(graph);
@@ -167,7 +180,8 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                     .as_ref()
                     .and_then(|(_, custom)| custom.as_ref())
                     .unwrap_or(base);
-                active.calc_loaded(bundler_idx, &children, &mut flags, walk);
+                written.extend(orders.of(&children));
+                active.calc_loaded(bundler_idx, &children, &written, &mut flags, walk);
             };
             for (loc, children) in ordered {
                 if load_peer_last
@@ -292,10 +306,10 @@ pub(super) fn walk_skipped_bundlers<'g, 'a: 'g>(
         if let Some(hidden) = hidden_edges.get(bundler) {
             persistent
                 .get_or_insert_with(|| graph.clone())
-                .remove_edges(bundler_idx, hidden);
+                .hide_copies_outside(bundler_idx, hidden);
         }
         let active = persistent.as_ref().unwrap_or(graph);
-        active.calc_loaded(bundler_idx, &children, flags, walk);
+        active.calc_loaded(bundler_idx, &children, &NamesAsWritten::new(), flags, walk);
     }
     let active = persistent.as_ref().unwrap_or(graph);
     active.keep_needed_shadows(&indices, flags);

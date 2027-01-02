@@ -324,7 +324,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &recalculation,
         forgets,
     )
-    .with_order(known, &lockfile.package_order, key_orders);
+    .with_order(known, &lockfile.package_order, key_orders, lookup);
     if unflagged_lockfile.is_some() {
         recomputed_flags
             .entry(String::new())

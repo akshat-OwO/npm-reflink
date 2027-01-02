@@ -4,6 +4,7 @@ mod same_text;
 mod support;
 mod without_skipped;
 mod workspaces;
+mod written_order;
 
 use npm_reflink_testing::{TempDir, npm_lockfile_text};
 use serde_json::json;

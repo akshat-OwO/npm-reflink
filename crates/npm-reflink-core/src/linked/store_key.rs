@@ -7,16 +7,23 @@ use sha3::{
 
 use super::*;
 
+pub(super) struct Reachable {
+    pub(super) packages: Vec<usize>,
+    pub(super) skipped_links: Vec<usize>,
+}
+
 impl IsolatedGraph<'_> {
-    pub(super) fn reachable_external(&self) -> Result<Vec<usize>, IneligibleReason> {
+    pub(super) fn reachable(&self) -> Result<Reachable, IneligibleReason> {
         let Self {
             nodes,
             workspace_ids,
             walked_inert,
+            skipped_link_targets,
             edges_out,
             ..
         } = self;
         let mut reachable_external: Vec<usize> = Vec::new();
+        let mut skipped_links: Vec<usize> = Vec::new();
         {
             let mut processed: BTreeSet<usize> = BTreeSet::new();
             let mut queue: Vec<usize> = Vec::with_capacity(1 + workspace_ids.len());
@@ -36,6 +43,10 @@ impl IsolatedGraph<'_> {
                 {
                     continue;
                 }
+                if skipped_link_targets.contains_key(&next) {
+                    skipped_links.push(next);
+                    continue;
+                }
                 for &dep in &edges_out[next] {
                     if !nodes[dep].is_workspace {
                         queue.push(dep);
@@ -47,7 +58,10 @@ impl IsolatedGraph<'_> {
             }
         }
 
-        Ok(reachable_external)
+        Ok(Reachable {
+            packages: reachable_external,
+            skipped_links,
+        })
     }
 
     pub(super) fn store_keys(&self, reachable_external: &[usize]) -> BTreeMap<usize, String> {

@@ -122,6 +122,8 @@ pub(crate) enum FlagWalk {
 
 pub(crate) type EdgeNames<'g> = dyn Fn(&'g str, &'g LockfilePackage<'g>) -> Vec<&'g str> + 'g;
 
+pub(crate) type NamesAsWritten = BTreeMap<usize, Vec<String>>;
+
 pub(crate) type LazyFlagGraph<'g, 'a> = dyn Fn() -> &'g FlagGraph<'g, 'a> + 'g;
 
 #[derive(Clone)]
@@ -276,20 +278,55 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         &self,
         bundler: usize,
         loaded: &[usize],
+        written: &NamesAsWritten,
         flags: &mut [DepFlags],
         walk: FlagWalk,
     ) {
         for &node in loaded {
             flags[node] = DepFlags::ALL;
         }
-        self.unset_from(bundler, flags, walk);
+        self.unset_in_written_order(bundler, written, flags, walk);
+    }
+
+    pub(crate) fn has_several_edges(&self, node: usize) -> bool {
+        self.edges(node).len() > 1
+    }
+
+    pub(crate) fn reaches_a_peer_edge(&self, start: usize) -> bool {
+        let mut seen = vec![false; self.locs.len()];
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if std::mem::replace(&mut seen[node], true) {
+                continue;
+            }
+            if self.entries[node].link {
+                stack.extend(self.link_target(node));
+            }
+            for edge in self.edges(node) {
+                if edge.peer {
+                    return true;
+                }
+                stack.push(edge.to);
+            }
+        }
+        false
     }
 
     fn unset_from(&self, start: usize, flags: &mut [DepFlags], walk: FlagWalk) {
+        self.unset_in_written_order(start, &NamesAsWritten::new(), flags, walk);
+    }
+
+    fn unset_in_written_order(
+        &self,
+        start: usize,
+        written: &NamesAsWritten,
+        flags: &mut [DepFlags],
+        walk: FlagWalk,
+    ) {
         match walk {
             FlagWalk::Queue => self.unset_by_queue(start, flags),
-            FlagWalk::Depth => DepthWalk::new(self, flags, false).run(start),
-            FlagWalk::DepthMarkingPeers => DepthWalk::new(self, flags, true).run(start),
+            FlagWalk::Depth => DepthWalk::new(self, written, flags, false).run(start),
+            FlagWalk::DepthMarkingPeers => DepthWalk::new(self, written, flags, true).run(start),
         }
     }
 

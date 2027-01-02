@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     eligibility::evaluate::Packages,
+    extraneous::is_at_or_below,
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, NoopTree},
 };
 
@@ -57,8 +58,15 @@ impl Plan {
         &'p self,
         replaced: &'p BTreeSet<&str>,
     ) -> impl Iterator<Item = &'p PlannedNode> {
-        self.nodes.iter().filter(|node| {
-            matches!(&node.kind, PlannedNodeKind::Bundled { bundler, .. } if !replaced.contains(bundler.as_str()))
+        self.nodes.iter().filter(|node| match &node.kind {
+            PlannedNodeKind::Bundled { bundler, .. } => !replaced.contains(bundler.as_str()),
+            _ => {
+                let left = &self.recomputed.left_bundles;
+                left.contains(&node.path)
+                    && !replaced
+                        .iter()
+                        .any(|loc| !left.contains(*loc) && is_at_or_below(&node.path, loc))
+            }
         })
     }
 

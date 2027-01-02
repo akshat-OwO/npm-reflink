@@ -93,6 +93,7 @@ fn any_package(name: &'static str) -> impl Strategy<Value = Package> {
         Kind::Dev,
         Kind::Optional,
         Kind::OtherPlatform,
+        Kind::OtherPlatform,
         Kind::OtherEngine,
         Kind::Extraneous,
         Kind::InWorkspace,
@@ -114,7 +115,7 @@ fn any_project() -> impl Strategy<Value = Project> {
             "10.9.11", "11.0.0", "11.3.0", "11.6.1", "11.6.2", "11.21.3", "12.2.3",
         ]),
         prop::sample::select(&["ci", "install"]),
-        prop::sample::select(&["", "--omit=dev", "--omit=optional", LINKED]),
+        prop::sample::select(&["", "--omit=dev", "--omit=optional", LINKED, LINKED]),
     )
         .prop_map(
             |(
@@ -238,6 +239,10 @@ impl Project {
                 }
                 Kind::Extraneous => entry["extraneous"] = json!(true),
             }
+            if self.skipped_ones_link && self.flag == LINKED && *name == "t" {
+                let others = ["@s/b", "B", "a", "w", "z"].map(|name| (name, "1.0.0"));
+                entry["optionalDependencies"] = json!(BTreeMap::from(others));
+            }
             let tree = TREES[usize::from(*kind == Kind::InWorkspace && index % 2 == 0)];
             let location = format!("{tree}/{name}");
             if self.bundles && *kind == Kind::Required {
@@ -325,6 +330,15 @@ fn a_rollback_expects_what_staging_made() {
                 "links unlike lockfile",
                 !plan.workspace_link_bins.is_empty(),
             ),
+            (
+                "links commands in a linked folder",
+                plan.linked.iter().any(|linked| {
+                    linked.folders.keys().any(|folder| {
+                        let tree = format!("{folder}/node_modules");
+                        !links_by_phase(&plan, &tree, LinkedBins::Nothing).is_empty()
+                    })
+                }),
+            ),
         ] {
             *seen.entry(case).or_default() += usize::from(happens);
         }
@@ -343,10 +357,15 @@ fn assert_same_entries(cwd: &Path, plan: &Plan, hidden_lockfile: &str, project: 
     let tree = json!({ "path": "node_modules", "existed": true });
     let mut tree: PublishedTree = serde_json::from_value(tree).unwrap();
     tree.describe_plan(plan);
-    let dirs = &tree.skipped_parent_dirs;
-    let made = MadeForPackages::read(cwd, hidden_lockfile, dirs, &tree.link_bins).unwrap();
+    let made = MadeForPackages::read(cwd, hidden_lockfile, &tree).unwrap();
     let context = || format!("{project:?}\n{hidden_lockfile}");
-    for path in TREES {
+    let folders: Vec<String> = tree
+        .linked_folders
+        .iter()
+        .map(|folder| format!("{folder}/node_modules"))
+        .collect();
+    for path in TREES.map(str::to_owned).into_iter().chain(folders) {
+        let path = path.as_str();
         path.clone_into(&mut tree.path);
         for linked in [
             LinkedBins::Nothing,
