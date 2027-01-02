@@ -353,10 +353,19 @@ fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
             path: "noop",
         },
         Step {
-            label: "without a lockfile, ignored",
+            label: "without a lockfile, no-save, ignored",
             before: |dir| {
                 fs::remove_dir_all(dir.join("node_modules")).unwrap();
                 fs::remove_file(dir.join("package-lock.json")).unwrap();
+            },
+            command: &["install", "--no-save", "--ignore-scripts"],
+            path: AFTER_RESOLVE,
+        },
+        Step {
+            label: "without a lockfile, ignored",
+            before: |dir| {
+                fs::remove_dir_all(dir.join("node_modules")).unwrap();
+                let _ = fs::remove_file(dir.join("package-lock.json"));
             },
             command: &["install", "--ignore-scripts"],
             path: AFTER_RESOLVE,

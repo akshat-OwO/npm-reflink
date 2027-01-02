@@ -29,7 +29,7 @@ use crate::{
             npm_runs_ignored_prepare,
             plan::queue_linked_workspace_runs,
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
-            unreviewed_in_tree,
+            sort_unreviewed_scripts, unreviewed_in_tree,
         },
         store_access::{set_file_modified, touch_file_now},
     },
@@ -49,6 +49,7 @@ use crate::{
 pub(crate) fn build_noop_or_fallback(
     opts: &FastPathOptions,
     plan: &Plan,
+    lockfile_raw: &str,
     manifests: &crate::lockfile::ProjectManifests<'_>,
     policy: &Policy,
     npm_major: u32,
@@ -195,7 +196,7 @@ pub(crate) fn build_noop_or_fallback(
             return Some(FastPathResult::fallback(reason, elapsed));
         }
     };
-    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
+    sort_unreviewed_scripts(&mut unreviewed_scripts, plan, lockfile_raw);
 
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),

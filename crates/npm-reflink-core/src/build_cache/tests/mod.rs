@@ -347,6 +347,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
         built_with_gyp: Default::default(),
+        gypfile_false: Default::default(),
     }
 }
 

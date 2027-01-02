@@ -88,6 +88,7 @@ pub(crate) struct Resolved {
     pub(crate) lockfile: String,
     pub(crate) extraneous: ExtraneousFlags,
     pub(crate) configs: BTreeMap<String, Value>,
+    pub(crate) gypfile_false: BTreeSet<String>,
     pub(crate) open_edges: OpenEdges,
     pub(crate) overridden_peers: Vec<Value>,
     pub(crate) locations_in_npms_order: Vec<String>,

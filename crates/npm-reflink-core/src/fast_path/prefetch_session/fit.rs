@@ -5,9 +5,7 @@ use crate::{
     fast_path::{
         noop::plan_has_linked_prepare,
         prefetch_session::early_staging::{Parent, StagedNode},
-        scripts::{
-            links::linked_folders_have_scripts, npm_prepares_links_anyway, read_pkg_install_scripts,
-        },
+        scripts::{links::linked_folders_have_scripts, npm_prepares_links_anyway},
     },
     lockfile::ProjectManifests,
     store::Integrity,
@@ -99,8 +97,5 @@ pub(crate) fn needs_private_files(
 ) -> bool {
     has_bundle_dependencies
         || fs::symlink_metadata(entry_dir.join("node_modules")).is_ok()
-        || (scripts_may_run
-            && (node_mutable
-                || (entry_dir.join("binding.gyp").is_file()
-                    && !read_pkg_install_scripts(entry_dir, false).is_empty())))
+        || (scripts_may_run && (node_mutable || entry_dir.join("binding.gyp").is_file()))
 }

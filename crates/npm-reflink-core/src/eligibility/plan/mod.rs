@@ -1,7 +1,5 @@
-use std::cmp::Ordering;
-
 use super::*;
-use crate::{hidden_lockfile::en_locale_cmp, lifecycle::ScriptManifest, policy::EdgeName};
+use crate::{lifecycle::ScriptManifest, policy::EdgeName};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
@@ -58,6 +56,7 @@ impl Eligibility {
 pub(crate) struct ResolvedHere {
     pub(crate) extraneous: ExtraneousFlags,
     pub(crate) configs: BTreeMap<String, serde_json::Value>,
+    pub(crate) gypfile_false: BTreeSet<String>,
     pub(crate) overridden_peers: Vec<serde_json::Value>,
     pub(crate) locations_in_npms_order: Vec<String>,
 }
@@ -176,6 +175,8 @@ pub struct Plan {
     pub(crate) workspace_entry_text: EntryTexts,
     #[serde(skip)]
     pub(crate) built_with_gyp: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) gypfile_false: BTreeSet<String>,
 }
 
 impl Plan {
@@ -250,6 +251,15 @@ impl Plan {
             .map_or(&node.bins, |link| &link.bins)
     }
 
+    pub(crate) fn has_gypfile_false(&self, path: &str) -> bool {
+        let location = self.source_lockfile_path(path);
+        self.gypfile_false.contains(location)
+            || self
+                .resolved_here
+                .as_ref()
+                .is_some_and(|resolved| resolved.gypfile_false.contains(location))
+    }
+
     pub(crate) fn is_resolved_here(&self) -> bool {
         self.resolved_here.is_some()
     }
@@ -257,17 +267,6 @@ impl Plan {
     pub(crate) fn overridden_peers(&self) -> Vec<serde_json::Value> {
         let resolved = self.resolved_here.as_ref();
         resolved.map_or_else(Vec::new, |resolved| resolved.overridden_peers.clone())
-    }
-
-    pub(crate) fn compare_as_npm_lists(&self, a: &str, b: &str) -> Ordering {
-        let place = |loc: &str| {
-            let listed = &self.resolved_here.as_ref()?.locations_in_npms_order;
-            listed.iter().position(|listed| listed == loc)
-        };
-        place(a)
-            .cmp(&place(b))
-            .then_with(|| node_modules_depth(a).cmp(&node_modules_depth(b)))
-            .then_with(|| en_locale_cmp(a, b))
     }
 
     pub fn is_linked(&self) -> bool {

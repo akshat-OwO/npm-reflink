@@ -50,6 +50,7 @@ fn the_scripts_of_a_link_to_the_root_run_as_often_as_with_npm() {
         let result = build_noop_or_fallback(
             &opts_for(tmp.path(), npm_major),
             &plan,
+            "",
             &manifests,
             &policy,
             npm_major,
