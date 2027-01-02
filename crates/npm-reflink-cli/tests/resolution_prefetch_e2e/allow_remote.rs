@@ -293,13 +293,14 @@ const stricterCases = {
     );
 }
 
-fn wait_until_exists(file: &Path) {
+fn appears_in_time(file: &Path) -> bool {
     for _ in 0..200 {
         if file.exists() {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    false
 }
 
 #[test]
@@ -334,6 +335,8 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
     let b_sri = pkg_b_sri.to_sri();
     let release = scratch.path().join("release-pkg-a");
     let held_until = release.clone();
+    let releases = Arc::new(Mutex::new(Vec::new()));
+    let recorded_releases = Arc::clone(&releases);
     let registry = LocalTarballRegistry::serve(move |base| {
         let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for prefix in ["", "/npm"] {
@@ -364,7 +367,8 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         move |path: &str, _head: &str| {
             seen.lock().unwrap().push(path.to_owned());
             if path.ends_with("/pkg-a-1.0.0.tgz") {
-                wait_until_exists(&held_until);
+                let was_released = appears_in_time(&held_until);
+                recorded_releases.lock().unwrap().push(was_released);
             }
             routes.get(path).map(|body| RegistryReply {
                 headers: Vec::new(),
@@ -441,6 +445,7 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         );
         assert_ok(&vanilla_out, &format!("vanilla {label}"));
         requests.lock().unwrap().clear();
+        releases.lock().unwrap().clear();
         fs::remove_file(&release).unwrap();
 
         let hooked = scratch.path().join(format!("{label}-hooked"));
@@ -462,6 +467,11 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         assert_ok(&out, &format!("hooked {label}"));
         let err = stderr_str(&out);
         let seen_reqs = std::mem::take(&mut *requests.lock().unwrap());
+        assert_eq!(
+            *releases.lock().unwrap(),
+            [true],
+            "{label}: pkg-a was sent before the plan without it:\n{err}"
+        );
         assert!(!err.contains("EALLOWREMOTE"), "{label}:\n{err}");
         assert!(
             err.contains("post-resolve fast-path: status=done"),
