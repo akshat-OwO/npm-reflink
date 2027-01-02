@@ -392,7 +392,7 @@ pub(super) struct SideBySide {
     work: TempDir,
     registry: Registry,
     hook: PathBuf,
-    vanilla: PathBuf,
+    pub(super) vanilla: PathBuf,
     pub(super) hooked: PathBuf,
     hardlinks: &'static str,
 }

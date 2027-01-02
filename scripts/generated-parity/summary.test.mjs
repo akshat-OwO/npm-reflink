@@ -43,12 +43,14 @@ test('the summary counts Fast-Path installs by npm and step, and shows each kind
   const stopped = { stopped: 271, signature: ['#271 no longer differs'], size: 1, description: 'registry:' };
   const more = renderSummary([
     fell('cache-miss', true), fell('cache-miss', false), fell('existing-tree: link `node_modules/a` is new', false),
+    fell('detached packages/a/node_modules/mu_1', false),
     { seed: 'known-271', npm: '11.1.0', known: 271, status: 'stopped', steps: [step('done')], failure: stopped },
   ]);
   assert.match(more, /\| cache-miss \| yes \| 1 \|/);
   assert.match(more, /\| cache-miss \| \*\*no\*\* \| 1 \|/);
   assert.match(more, /\| existing-tree: link `\.\.\.` is new \| yes \| 1 \|/);
-  assert.match(more, /did 0 of the 3 installs/, 'a known case does not count for the share');
+  assert.match(more, /\| detached packages\/a\/\.\.\. \| yes \| 1 \|/);
+  assert.match(more, /did 0 of the 4 installs/, 'a known case does not count for the share');
   assert.match(more, /Of these, 1 check a known difference\. \*\*1\*\* no longer differ\./);
   assert.match(more, /known-271, npm 11\.1\.0: #271 no longer differs/);
 });

@@ -211,3 +211,70 @@ fn legacy_peer_deps_keeps_the_fast_path_for_a_lockfile_saved_without_it() {
     let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
     assert!(!saved.contains("node_modules/lone"));
 }
+
+#[test]
+fn a_plain_override_that_detaches_a_workspace_copy_matches_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        package("part", "0.3.0", json!({})),
+        package("part", "1.2.3", json!({})),
+    ];
+    let mut pkg = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+    });
+    let both = SideBySide::new(&published, &pkg);
+    both.write(
+        "packages/a/package.json",
+        &json!({ "name": "ws-a", "version": "1.0.0", "dependencies": { "part": "1.2.3" } })
+            .to_string(),
+    );
+    both.write(
+        "packages/b/package.json",
+        &json!({ "name": "ws-b", "version": "1.0.0", "dependencies": { "part": "0.x" } })
+            .to_string(),
+    );
+    both.install(&["install"], "");
+    let lock_with_copy = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
+    assert!(lock_with_copy.contains("\"packages/b/node_modules/part\""));
+    assert!(both.hooked.join("packages/b/node_modules/part").is_dir());
+
+    pkg["overrides"] = json!({ "part": "1.2.3" });
+    both.write("package.json", &pkg.to_string());
+
+    let detaches = active_npm_detaches_workspace_overrides();
+    let expected_install = if detaches {
+        "post-resolve fast-path: fallback: detached packages/b/node_modules/part"
+    } else {
+        "post-resolve fast-path: status="
+    };
+    let expected_ci = if detaches {
+        "post-resolve fast-path: fallback: detached packages/b/node_modules/part"
+    } else {
+        "post-resolve fast-path: status=done"
+    };
+
+    both.install(&["install"], expected_install);
+    assert_trees_match_npm(
+        &snapshot_tree(&both.vanilla.join("packages/b/node_modules")),
+        &snapshot_tree(&both.hooked.join("packages/b/node_modules")),
+    );
+    assert_eq!(
+        both.hooked.join("packages/b/node_modules/part").exists(),
+        both.vanilla.join("packages/b/node_modules/part").exists(),
+    );
+
+    both.write("package-lock.json", &lock_with_copy);
+    both.install(&["ci"], expected_ci);
+    assert_trees_match_npm(
+        &snapshot_tree(&both.vanilla.join("packages/b/node_modules")),
+        &snapshot_tree(&both.hooked.join("packages/b/node_modules")),
+    );
+    assert_eq!(
+        both.hooked.join("packages/b/node_modules/part").exists(),
+        both.vanilla.join("packages/b/node_modules/part").exists(),
+    );
+}
